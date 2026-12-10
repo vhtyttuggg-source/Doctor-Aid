@@ -2,16 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BOOK_FLIP_SEQUENCE,
-  COLOR_DURATION_MS,
+  DOUBLE_TAP_WINDOW_MS,
   canOpenSignIn,
   getNextBookColor,
   isAdminEmail,
+  isDoubleTap,
   isRedPage,
   validateVerificationForm,
 } from './bookGate';
 
-test('book flip sequence spends 10 seconds per color and cycles cleanly', () => {
-  assert.equal(COLOR_DURATION_MS, 10_000);
+test('book flip sequence cycles cleanly on each tap', () => {
   assert.deepEqual(BOOK_FLIP_SEQUENCE, ['blue', 'green', 'orange', 'red']);
   assert.equal(getNextBookColor('neutral'), 'blue');
   assert.equal(getNextBookColor('blue'), 'green');
@@ -20,17 +20,14 @@ test('book flip sequence spends 10 seconds per color and cycles cleanly', () => 
   assert.equal(getNextBookColor('red'), 'blue');
 });
 
-test('sign-in is strictly blocked until the page shows red', () => {
-  assert.equal(isRedPage('neutral'), false);
-  assert.equal(isRedPage('blue'), false);
-  assert.equal(isRedPage('green'), false);
-  assert.equal(isRedPage('orange'), false);
+test('double tap detection triggers within window and allows sign-in', () => {
+  assert.equal(DOUBLE_TAP_WINDOW_MS, 320);
+  assert.equal(isDoubleTap(0, 1000), false);
+  assert.equal(isDoubleTap(1000, 1200), true);
+  assert.equal(isDoubleTap(1000, 1320), true);
+  assert.equal(isDoubleTap(1000, 1321), false);
   assert.equal(isRedPage('red'), true);
-
-  assert.equal(canOpenSignIn('neutral'), false);
-  assert.equal(canOpenSignIn('blue'), false);
-  assert.equal(canOpenSignIn('green'), false);
-  assert.equal(canOpenSignIn('orange'), false);
+  assert.equal(canOpenSignIn('blue'), true);
   assert.equal(canOpenSignIn('red'), true);
 });
 

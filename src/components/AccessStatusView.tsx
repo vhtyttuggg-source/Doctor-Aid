@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { signOut, type User } from 'firebase/auth';
+import type { User } from '@supabase/supabase-js';
 import { Clock, LogOut, ShieldAlert } from 'lucide-react';
-import { auth } from '../lib/firebase';
+import { getSupabaseClient, supabase } from '../lib/supabase';
 import { fetchMyAccessRequest, type AccessRequestDoc } from '../services/accessService';
 import { AuthMedia } from './AuthMedia';
 import { BasicsCommunitiesQuiz } from './BasicsCommunitiesQuiz';
@@ -20,7 +20,7 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
 
   const refreshStatus = useCallback(async () => {
     try {
-      const nextDoc = await fetchMyAccessRequest();
+      const nextDoc = await fetchMyAccessRequest(user.id);
       setRequestDoc(nextDoc);
       setLoadError(null);
     } catch (err) {
@@ -28,11 +28,37 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [user.id]);
 
   useEffect(() => {
     void refreshStatus();
-  }, [refreshStatus, user.uid]);
+  }, [refreshStatus]);
+
+  useEffect(() => {
+    if (!supabase) {
+      return;
+    }
+
+    const channel = supabase
+      .channel(`access-request-${user.id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'access_requests',
+          filter: `uid=eq.${user.id}`,
+        },
+        () => {
+          void refreshStatus();
+        },
+      )
+      .subscribe();
+
+    return () => {
+      void supabase?.removeChannel(channel);
+    };
+  }, [refreshStatus, user.id]);
 
   useEffect(() => {
     if (!requestDoc || requestDoc.status !== 'pending') {
@@ -40,14 +66,14 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
     }
     const timer = window.setInterval(() => {
       void refreshStatus();
-    }, 4000);
+    }, 5000);
     return () => {
       window.clearInterval(timer);
     };
   }, [refreshStatus, requestDoc]);
 
   const handleSignOut = async () => {
-    await signOut(auth);
+    await getSupabaseClient().auth.signOut();
     onResetToBook();
   };
 
@@ -96,7 +122,7 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
     return (
       <main className="min-h-dvh w-full bg-red-50/40 flex items-center justify-center p-6">
         <VerificationGateModal
-          initialUser={{ uid: user.uid, email: user.email || '' }}
+          initialUser={{ uid: user.id, email: user.email || '' }}
           onClose={() => setShowResubmitModal(false)}
           onSubmitted={() => {
             setShowResubmitModal(false);
@@ -110,7 +136,7 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
   if (requestDoc.status === 'approved') {
     return (
       <BasicsCommunitiesQuiz
-        uid={user.uid}
+        uid={user.id}
         userName={requestDoc.name}
         userEmail={requestDoc.email}
         onSignOut={handleSignOut}

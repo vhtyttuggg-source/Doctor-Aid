@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { signInWithPopup } from 'firebase/auth';
 import {
   Camera,
   CheckCircle2,
@@ -10,13 +9,14 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { auth, googleProvider } from '../lib/firebase';
+import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
 import {
+  checkUserIsAdmin,
   reportCameraBlockedFeedback,
   submitAccessRequest,
   uploadMedia,
 } from '../services/accessService';
-import { isAdminEmail, validateVerificationForm } from '../utils/bookGate';
+import { validateVerificationForm } from '../utils/bookGate';
 
 interface VerificationGateModalProps {
   onClose: () => void;
@@ -51,6 +51,10 @@ export function VerificationGateModal({
 
   const [name, setName] = useState('');
   const [info, setInfo] = useState('');
+  const [email, setEmail] = useState(initialUser?.email ?? '');
+  const [password, setPassword] = useState('');
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [isAdminSignInMode, setIsAdminSignInMode] = useState(false);
 
   const [photoBlob, setPhotoBlob] = useState<Blob | null>(null);
   const [recordingBlob, setRecordingBlob] = useState<Blob | null>(null);
@@ -60,6 +64,7 @@ export function VerificationGateModal({
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const stopMediaStream = useCallback(() => {
     if (timerRef.current !== null) {
@@ -359,12 +364,68 @@ export function VerificationGateModal({
     hasRecording: Boolean(recordingBlob),
   });
 
+  const authenticateWithSupabase = async () => {
+    const supabase = getSupabaseClient();
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (sessionData.session?.user) {
+      return sessionData.session.user;
+    }
+
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !password) {
+      throw new Error('Email and password are required.');
+    }
+
+    if (authMode === 'signup') {
+      const { data, error } = await supabase.auth.signUp({
+        email: trimmedEmail,
+        password,
+      });
+      if (error) {
+        throw new Error(error.message);
+      }
+      if (!data.session?.user) {
+        setStatusNotice(
+          'Account created. Check your email to verify your address, then sign in.',
+        );
+        setAuthMode('signin');
+        return null;
+      }
+      return data.session.user;
+    }
+
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: trimmedEmail,
+      password,
+    });
+    if (error) {
+      throw new Error(error.message);
+    }
+    if (!data.user) {
+      throw new Error('Unable to sign in with Supabase.');
+    }
+    return data.user;
+  };
+
   const handleSubmitAndSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitError(null);
+    setStatusNotice(null);
+
+    if (!isSupabaseConfigured) {
+      setSubmitError(
+        'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in environment variables.',
+      );
+      return;
+    }
 
     if (!validation.valid) {
       setSubmitError(validation.error || 'Please complete all required fields.');
+      return;
+    }
+
+    if (!initialUser && (!email.trim() || password.length < 6)) {
+      setSubmitError('Please enter a valid email and a password of at least 6 characters.');
       return;
     }
 
@@ -385,29 +446,29 @@ export function VerificationGateModal({
         uploadRecording = live.recording;
       }
 
-      let currentUser = auth.currentUser;
+      const currentUser = await authenticateWithSupabase();
       if (!currentUser) {
-        const result = await signInWithPopup(auth, googleProvider);
-        currentUser = result.user;
+        return;
       }
 
       if (!currentUser.email) {
-        throw new Error('Verified Google email is required.');
+        throw new Error('Verified email address is required.');
       }
 
-      if (isAdminEmail(currentUser.email, currentUser.emailVerified)) {
+      if (await checkUserIsAdmin(currentUser)) {
         stopMediaStream();
         onSubmitted();
         return;
       }
 
-      await currentUser.getIdToken(true);
       const [photoUrl, recordingUrl] = await Promise.all([
         uploadMedia('photo', uploadPhoto),
         uploadMedia('recording', uploadRecording),
       ]);
 
       await submitAccessRequest({
+        uid: currentUser.id,
+        email: currentUser.email,
         name,
         info,
         photoUrl,
@@ -423,19 +484,46 @@ export function VerificationGateModal({
     }
   };
 
-  const handleAdminSignIn = async () => {
+  const handleAdminSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
     setSubmitError(null);
+    setStatusNotice(null);
+
+    if (!isSupabaseConfigured) {
+      setSubmitError(
+        'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in environment variables.',
+      );
+      return;
+    }
+
+    if (!email.trim() || !password) {
+      setSubmitError('Administrator email and password are required.');
+      return;
+    }
+
     setIsSubmitting(true);
     try {
-      await signInWithPopup(auth, googleProvider);
+      const supabase = getSupabaseClient();
+      const { error } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+      if (error) {
+        throw new Error(error.message);
+      }
       stopMediaStream();
       onSubmitted();
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'Sign-in was cancelled.');
+      setSubmitError(err instanceof Error ? err.message : 'Admin sign-in failed.');
     } finally {
       setIsSubmitting(false);
     }
   };
+
+  const canSubmitUserForm =
+    validation.valid &&
+    isSupabaseConfigured &&
+    (Boolean(initialUser) || (email.trim().length > 0 && password.length >= 6));
 
   return (
     <div
@@ -450,10 +538,12 @@ export function VerificationGateModal({
             <span className="text-3xl leading-none" aria-hidden="true">📕</span>
             <div>
               <h2 id="gate-modal-title" className="text-lg font-semibold text-neutral-900">
-                Verification & Sign In
+                {isAdminSignInMode ? 'Administrator Sign In' : 'Verification & Sign In'}
               </h2>
               <p className="text-xs text-neutral-600">
-                Camera & recording access is required for admin approval before sign-in.
+                {isAdminSignInMode
+                  ? 'Sign in with your administrator Supabase account.'
+                  : 'Camera & recording access is required for admin approval before sign-in.'}
               </p>
             </div>
           </div>
@@ -472,249 +562,385 @@ export function VerificationGateModal({
           )}
         </div>
 
-        <form onSubmit={handleSubmitAndSignIn} className="space-y-4">
-          <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-sm font-medium text-neutral-800">
-                <Camera className="w-4 h-4 text-red-600" />
-                <span>1. Camera & Recording Access</span>
+        {!isSupabaseConfigured && (
+          <div
+            role="alert"
+            className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-800"
+          >
+            Supabase is not configured. Set <code className="font-mono">VITE_SUPABASE_URL</code> and{' '}
+            <code className="font-mono">VITE_SUPABASE_ANON_KEY</code> in environment variables.
+          </div>
+        )}
+
+        {isAdminSignInMode ? (
+          <form onSubmit={handleAdminSignIn} className="space-y-4">
+            <div className="space-y-3">
+              <div>
+                <label htmlFor="admin-email" className="block text-xs font-medium text-neutral-700 mb-1">
+                  Admin Email
+                </label>
+                <input
+                  id="admin-email"
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  required
+                  placeholder="admin@example.com"
+                  className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                />
               </div>
-              {(hasCameraAccess || (isFallbackMode && photoBlob && recordingBlob)) && (
-                <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  {hasCameraAccess ? 'Active' : 'Uploaded'}
-                </span>
-              )}
+
+              <div>
+                <label htmlFor="admin-password" className="block text-xs font-medium text-neutral-700 mb-1">
+                  Password
+                </label>
+                <input
+                  id="admin-password"
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                  placeholder="Enter password"
+                  className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                />
+              </div>
             </div>
 
-            {!hasCameraAccess && !isFallbackMode && (
-              <div className="space-y-2.5">
-                <p className="text-xs text-neutral-600">
-                  Allow camera and microphone access, then enter your name and info to activate Sign In.
-                </p>
-                <button
-                  type="button"
-                  onClick={handleRequestCameraAndMic}
-                  disabled={isRequestingMedia}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-red-600 text-white text-sm font-medium hover:bg-red-700 disabled:opacity-60 transition-colors cursor-pointer"
-                >
-                  {isRequestingMedia ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Video className="w-4 h-4" />
-                  )}
-                  Allow Camera & Recording
-                </button>
+            {submitError && (
+              <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                {submitError}
+              </p>
+            )}
 
-                {cameraError && (
-                  <div
-                    role="alert"
-                    className="rounded-xl bg-red-50 border border-red-200 p-3 space-y-2"
-                  >
-                    <div className="flex items-start gap-2 text-xs text-red-700">
-                      <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
-                      <span>{cameraError}</span>
-                    </div>
-                    {feedbackSent && (
-                      <p className="text-[11px] font-medium text-emerald-700">
-                        Diagnostic feedback sent to backend. Only an admin can grant access.
-                      </p>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsFallbackMode(true);
-                        photoBlobRef.current = null;
-                        recordingBlobRef.current = null;
-                        setPhotoBlob(null);
-                        setRecordingBlob(null);
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-red-200 text-xs font-medium text-red-700 hover:bg-red-100 transition-colors cursor-pointer"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      Use File Upload Fallback
-                    </button>
-                  </div>
+            <button
+              type="submit"
+              disabled={!isSupabaseConfigured || isSubmitting}
+              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+              Sign In as Admin
+            </button>
+
+            <div className="pt-2 border-t border-neutral-100 flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAdminSignInMode(false);
+                  setSubmitError(null);
+                }}
+                className="text-xs font-medium text-neutral-600 hover:text-neutral-900 cursor-pointer"
+              >
+                Back to user verification
+              </button>
+            </div>
+          </form>
+        ) : (
+          <form onSubmit={handleSubmitAndSignIn} className="space-y-4">
+            <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-medium text-neutral-800">
+                  <Camera className="w-4 h-4 text-red-600" />
+                  <span>1. Camera & Recording Access</span>
+                </div>
+                {(hasCameraAccess || (isFallbackMode && photoBlob && recordingBlob)) && (
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {hasCameraAccess ? 'Active' : 'Uploaded'}
+                  </span>
                 )}
               </div>
-            )}
 
-            {hasCameraAccess && (
-              <div className="space-y-2">
-                <div className="relative rounded-xl overflow-hidden bg-neutral-900 aspect-video">
-                  <video
-                    ref={videoRef}
-                    autoPlay
-                    muted
-                    playsInline
-                    className="w-full h-full object-cover"
-                  />
-                  {isRecording && (
-                    <div className="absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 bg-red-600 text-white text-xs font-semibold px-2.5 py-1 rounded-full">
-                      <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
-                      REC 00:0{recordSeconds}
-                    </div>
-                  )}
-                </div>
-                <p className="text-[11px] text-neutral-500">
-                  Camera verification is active. Fill in your name and info below to sign in.
-                </p>
-              </div>
-            )}
-
-            {isFallbackMode && !hasCameraAccess && (
-              <div className="space-y-3 rounded-xl bg-white border border-neutral-200 p-3">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-medium text-neutral-800">
-                    Camera blocked fallback — upload verification files
+              {!hasCameraAccess && !isFallbackMode && (
+                <div className="space-y-2.5">
+                  <p className="text-xs text-neutral-600">
+                    Allow camera and microphone access, then enter your details to activate Sign In.
                   </p>
                   <button
                     type="button"
                     onClick={handleRequestCameraAndMic}
-                    className="text-xs font-medium text-red-600 hover:underline cursor-pointer"
+                    disabled={isRequestingMedia}
+                    className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-red-600 text-white text-sm font-medium hover:bg-red-700 disabled:opacity-60 transition-colors cursor-pointer"
                   >
-                    Retry Camera
+                    {isRequestingMedia ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Video className="w-4 h-4" />
+                    )}
+                    Allow Camera & Recording
                   </button>
-                </div>
 
-                {feedbackSent && (
-                  <p className="text-[11px] text-emerald-700 font-medium">
-                    Backend notified of blocked camera. Admin approval is required before entry.
-                  </p>
-                )}
-
-                <div className="space-y-2">
-                  <div>
-                    <label
-                      htmlFor="fallback-photo"
-                      className="block text-[11px] font-medium text-neutral-600 mb-1"
+                  {cameraError && (
+                    <div
+                      role="alert"
+                      className="rounded-xl bg-red-50 border border-red-200 p-3 space-y-2"
                     >
-                      Verification Picture (JPG, PNG, or WebP)
-                    </label>
-                    <input
-                      id="fallback-photo"
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0] || null;
-                        photoBlobRef.current = file;
-                        setPhotoBlob(file);
-                      }}
-                      className="block w-full text-xs text-neutral-700 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-neutral-100 file:text-neutral-800 file:font-medium hover:file:bg-neutral-200"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="fallback-recording"
-                      className="block text-[11px] font-medium text-neutral-600 mb-1"
-                    >
-                      Verification Recording (WebM or MP4)
-                    </label>
-                    <input
-                      id="fallback-recording"
-                      type="file"
-                      accept="video/webm,video/mp4"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0] || null;
-                        recordingBlobRef.current = file;
-                        setRecordingBlob(file);
-                      }}
-                      className="block w-full text-xs text-neutral-700 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-neutral-100 file:text-neutral-800 file:font-medium hover:file:bg-neutral-200"
-                    />
-                  </div>
-
-                  <div className="pt-1 border-t border-neutral-100 space-y-1.5">
-                    <label
-                      htmlFor="camera-feedback-note"
-                      className="block text-[11px] font-medium text-neutral-600"
-                    >
-                      Optional note to backend/admin about blocked camera
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="camera-feedback-note"
-                        type="text"
-                        value={feedbackNote}
-                        onChange={(e) => setFeedbackNote(e.target.value)}
-                        maxLength={300}
-                        placeholder="Describe browser or device issue..."
-                        className="flex-1 px-2.5 py-1.5 rounded-lg border border-neutral-300 text-xs text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500"
-                      />
+                      <div className="flex items-start gap-2 text-xs text-red-700">
+                        <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{cameraError}</span>
+                      </div>
+                      {feedbackSent && (
+                        <p className="text-[11px] font-medium text-emerald-700">
+                          Diagnostic feedback saved. Only an admin can grant access.
+                        </p>
+                      )}
                       <button
                         type="button"
-                        onClick={handleSendFeedbackNote}
-                        disabled={!feedbackNote.trim() || noteSending}
-                        className="px-3 py-1.5 rounded-lg bg-neutral-900 text-white text-xs font-medium hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
+                        onClick={() => {
+                          setIsFallbackMode(true);
+                          photoBlobRef.current = null;
+                          recordingBlobRef.current = null;
+                          setPhotoBlob(null);
+                          setRecordingBlob(null);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-red-200 text-xs font-medium text-red-700 hover:bg-red-100 transition-colors cursor-pointer"
                       >
-                        {noteSending ? 'Sending...' : 'Send Note'}
+                        <Upload className="w-3.5 h-3.5" />
+                        Use File Upload Fallback
                       </button>
                     </div>
-                    {noteSentSuccess && (
-                      <p className="text-[11px] text-emerald-700">Note sent to backend.</p>
+                  )}
+                </div>
+              )}
+
+              {hasCameraAccess && (
+                <div className="space-y-2">
+                  <div className="relative rounded-xl overflow-hidden bg-neutral-900 aspect-video">
+                    <video
+                      ref={videoRef}
+                      autoPlay
+                      muted
+                      playsInline
+                      className="w-full h-full object-cover"
+                    />
+                    {isRecording && (
+                      <div className="absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 bg-red-600 text-white text-xs font-semibold px-2.5 py-1 rounded-full">
+                        <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
+                        REC 00:0{recordSeconds}
+                      </div>
                     )}
                   </div>
+                  <p className="text-[11px] text-neutral-500">
+                    Camera verification is active. Fill in your details below to sign in.
+                  </p>
                 </div>
+              )}
+
+              {isFallbackMode && !hasCameraAccess && (
+                <div className="space-y-3 rounded-xl bg-white border border-neutral-200 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-medium text-neutral-800">
+                      Camera blocked fallback — upload verification files
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleRequestCameraAndMic}
+                      className="text-xs font-medium text-red-600 hover:underline cursor-pointer"
+                    >
+                      Retry Camera
+                    </button>
+                  </div>
+
+                  {feedbackSent && (
+                    <p className="text-[11px] text-emerald-700 font-medium">
+                      Blocked camera noted. Admin approval is required before entry.
+                    </p>
+                  )}
+
+                  <div className="space-y-2">
+                    <div>
+                      <label
+                        htmlFor="fallback-photo"
+                        className="block text-[11px] font-medium text-neutral-600 mb-1"
+                      >
+                        Verification Picture (JPG, PNG, or WebP)
+                      </label>
+                      <input
+                        id="fallback-photo"
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0] || null;
+                          photoBlobRef.current = file;
+                          setPhotoBlob(file);
+                        }}
+                        className="block w-full text-xs text-neutral-700 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-neutral-100 file:text-neutral-800 file:font-medium hover:file:bg-neutral-200"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="fallback-recording"
+                        className="block text-[11px] font-medium text-neutral-600 mb-1"
+                      >
+                        Verification Recording (WebM or MP4)
+                      </label>
+                      <input
+                        id="fallback-recording"
+                        type="file"
+                        accept="video/webm,video/mp4"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0] || null;
+                          recordingBlobRef.current = file;
+                          setRecordingBlob(file);
+                        }}
+                        className="block w-full text-xs text-neutral-700 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-neutral-100 file:text-neutral-800 file:font-medium hover:file:bg-neutral-200"
+                      />
+                    </div>
+
+                    <div className="pt-1 border-t border-neutral-100 space-y-1.5">
+                      <label
+                        htmlFor="camera-feedback-note"
+                        className="block text-[11px] font-medium text-neutral-600"
+                      >
+                        Optional note to admin about blocked camera
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          id="camera-feedback-note"
+                          type="text"
+                          value={feedbackNote}
+                          onChange={(e) => setFeedbackNote(e.target.value)}
+                          maxLength={300}
+                          placeholder="Describe browser or device issue..."
+                          className="flex-1 px-2.5 py-1.5 rounded-lg border border-neutral-300 text-xs text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleSendFeedbackNote}
+                          disabled={!feedbackNote.trim() || noteSending}
+                          className="px-3 py-1.5 rounded-lg bg-neutral-900 text-white text-xs font-medium hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
+                        >
+                          {noteSending ? 'Sending...' : 'Send Note'}
+                        </button>
+                      </div>
+                      {noteSentSuccess && (
+                        <p className="text-[11px] text-emerald-700">Note saved.</p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label htmlFor="user-name" className="block text-xs font-medium text-neutral-700 mb-1">
+                  Full Name
+                </label>
+                <input
+                  id="user-name"
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  maxLength={100}
+                  required
+                  placeholder="Enter your name"
+                  className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                />
               </div>
+
+              <div>
+                <label htmlFor="user-info" className="block text-xs font-medium text-neutral-700 mb-1">
+                  Your Info / Reason for Access
+                </label>
+                <textarea
+                  id="user-info"
+                  value={info}
+                  onChange={(e) => setInfo(e.target.value)}
+                  maxLength={500}
+                  rows={3}
+                  required
+                  placeholder="Share your details or reason for requesting admin permission..."
+                  className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500 resize-none"
+                />
+              </div>
+
+              {!initialUser && (
+                <div className="pt-2 border-t border-neutral-100 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-neutral-700">
+                      {authMode === 'signin' ? 'Account Sign In' : 'Create Account'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode((m) => (m === 'signin' ? 'signup' : 'signin'));
+                        setSubmitError(null);
+                        setStatusNotice(null);
+                      }}
+                      className="text-xs font-medium text-red-600 hover:underline cursor-pointer"
+                    >
+                      {authMode === 'signin' ? 'Need an account? Sign up' : 'Already have an account? Sign in'}
+                    </button>
+                  </div>
+
+                  <div>
+                    <label htmlFor="user-email" className="block text-xs font-medium text-neutral-700 mb-1">
+                      Email Address
+                    </label>
+                    <input
+                      id="user-email"
+                      type="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      required
+                      placeholder="you@example.com"
+                      className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="user-password" className="block text-xs font-medium text-neutral-700 mb-1">
+                      Password
+                    </label>
+                    <input
+                      id="user-password"
+                      type="password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      required
+                      minLength={6}
+                      placeholder="Minimum 6 characters"
+                      className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {statusNotice && (
+              <p role="status" className="text-xs text-emerald-700 font-medium bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
+                {statusNotice}
+              </p>
             )}
-          </div>
 
-          <div className="space-y-3">
-            <div>
-              <label htmlFor="user-name" className="block text-xs font-medium text-neutral-700 mb-1">
-                Full Name
-              </label>
-              <input
-                id="user-name"
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                maxLength={100}
-                required
-                placeholder="Enter your name"
-                className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
-              />
-            </div>
+            {submitError && (
+              <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                {submitError}
+              </p>
+            )}
 
-            <div>
-              <label htmlFor="user-info" className="block text-xs font-medium text-neutral-700 mb-1">
-                Your Info / Reason for Access
-              </label>
-              <textarea
-                id="user-info"
-                value={info}
-                onChange={(e) => setInfo(e.target.value)}
-                maxLength={500}
-                rows={3}
-                required
-                placeholder="Share your details or reason for requesting admin permission..."
-                className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500 resize-none"
-              />
-            </div>
-          </div>
+            <button
+              type="submit"
+              disabled={!canSubmitUserForm || isSubmitting}
+              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+              {authMode === 'signup' && !initialUser ? 'Create Account & Submit' : 'Sign In'}
+            </button>
+          </form>
+        )}
 
-          {submitError && (
-            <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
-              {submitError}
-            </p>
-          )}
-
-          <button
-            type="submit"
-            disabled={!validation.valid || isSubmitting}
-            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-          >
-            {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
-            Sign In
-          </button>
-        </form>
-
-        {!initialUser && (
+        {!initialUser && !isAdminSignInMode && (
           <div className="pt-3 border-t border-neutral-100 flex items-center justify-between text-xs text-neutral-500">
             <span>Administrator?</span>
             <button
               type="button"
-              onClick={handleAdminSignIn}
+              onClick={() => {
+                setIsAdminSignInMode(true);
+                setSubmitError(null);
+                setStatusNotice(null);
+              }}
               disabled={isSubmitting}
               className="inline-flex items-center gap-1.5 font-medium text-neutral-700 hover:text-red-700 transition-colors cursor-pointer"
             >

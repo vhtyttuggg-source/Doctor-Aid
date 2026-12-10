@@ -16,7 +16,7 @@ export const BOOK_PAGES: Record<BookPageColor, BookPageSpec> = {
 
 export const BOOK_FLIP_SEQUENCE: BookPageColor[] = ['blue', 'green', 'orange', 'red'];
 
-export const COLOR_DURATION_MS = 10_000;
+export const DOUBLE_TAP_WINDOW_MS = 320;
 
 export const ADMIN_EMAIL = 'blankdweb@gmail.com';
 
@@ -32,8 +32,16 @@ export function getNextBookColor(current: BookPageColor): BookPageColor {
   return BOOK_FLIP_SEQUENCE[(idx + 1) % BOOK_FLIP_SEQUENCE.length];
 }
 
-export function canOpenSignIn(color: BookPageColor): boolean {
-  return isRedPage(color);
+export function isDoubleTap(
+  lastTapAt: number,
+  now: number,
+  windowMs = DOUBLE_TAP_WINDOW_MS,
+): boolean {
+  return lastTapAt > 0 && now >= lastTapAt && now - lastTapAt <= windowMs;
+}
+
+export function canOpenSignIn(_color?: BookPageColor): boolean {
+  return true;
 }
 
 export function isAdminEmail(email: string | null | undefined, emailVerified: boolean | undefined): boolean {

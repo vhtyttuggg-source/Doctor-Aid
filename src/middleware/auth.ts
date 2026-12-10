@@ -1,7 +1,8 @@
 import type { Request, Response, NextFunction } from 'express';
-import type { DecodedIdToken } from 'firebase-admin/auth';
-import { adminAuth } from '../lib/firebase-admin.ts';
-import { isUserAdmin } from '../db/queries.ts';
+import {
+  createSupabaseServerClient,
+  SupabaseServerNotConfiguredError,
+} from '../lib/supabaseServer.ts';
 
 export const ADMIN_EMAIL = 'blankdweb@gmail.com';
 export const ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -11,7 +12,6 @@ export interface VerifiedUser {
   email: string;
   emailVerified: boolean;
   isAdmin: boolean;
-  token: DecodedIdToken;
 }
 
 export interface AuthRequest extends Request {
@@ -35,30 +35,46 @@ export const requireAuth = async (
     return;
   }
 
+  let client;
   try {
-    const decoded = await adminAuth.verifyIdToken(token);
-    if (
-      !decoded.uid ||
-      !decoded.email ||
-      decoded.email_verified !== true ||
-      !ID_PATTERN.test(decoded.uid)
-    ) {
-      res.status(401).json({ error: 'Verified Google email is required' });
+    client = createSupabaseServerClient(token);
+  } catch (error) {
+    if (error instanceof SupabaseServerNotConfiguredError) {
+      res.status(503).json({ error: error.message });
       return;
     }
-
-    const dbAdmin = decoded.email === ADMIN_EMAIL ? true : await isUserAdmin(decoded.uid);
-
-    req.user = {
-      uid: decoded.uid,
-      email: decoded.email,
-      emailVerified: true,
-      isAdmin: dbAdmin,
-      token: decoded,
-    };
-    next();
-  } catch (error) {
-    console.error('Error verifying Firebase ID token:', error);
-    res.status(401).json({ error: 'Unauthorized: Invalid token' });
+    res.status(500).json({ error: 'Unable to initialize auth verification' });
+    return;
   }
+
+  const { data, error } = await client.auth.getUser(token);
+  if (error || !data?.user) {
+    res.status(401).json({ error: 'Unauthorized: Invalid token' });
+    return;
+  }
+
+  const user = data.user;
+  const emailVerified = Boolean(user.email_confirmed_at || user.confirmed_at);
+  if (!user.id || !user.email || !emailVerified || !ID_PATTERN.test(user.id)) {
+    res.status(401).json({ error: 'Verified email address is required' });
+    return;
+  }
+
+  let isAdmin = user.email === ADMIN_EMAIL;
+  if (!isAdmin) {
+    const { data: adminRows } = await client
+      .from('admins')
+      .select('uid')
+      .eq('uid', user.id)
+      .limit(1);
+    isAdmin = Array.isArray(adminRows) && adminRows.length > 0;
+  }
+
+  req.user = {
+    uid: user.id,
+    email: user.email,
+    emailVerified: true,
+    isAdmin,
+  };
+  next();
 };

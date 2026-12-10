@@ -1,4 +1,6 @@
-import { authFetch } from '../lib/firebase';
+import type { User } from '@supabase/supabase-js';
+import { getAccessToken, getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
+import { isAdminEmail } from '../utils/bookGate';
 
 export type AccessStatus = 'pending' | 'approved' | 'rejected';
 
@@ -15,30 +17,105 @@ export interface AccessRequestDoc {
   updatedAt?: string | null;
 }
 
-export interface AuthSessionInfo {
+interface AccessRequestRow {
   uid: string;
+  name: string;
   email: string;
-  isAdmin: boolean;
+  info: string;
+  photo_url: string;
+  recording_url: string;
+  status: AccessStatus;
+  reviewed_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
 }
 
-export async function fetchAuthSession(): Promise<AuthSessionInfo> {
-  const res = await authFetch('/api/auth/session');
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || 'Failed to verify session');
+export interface CameraFeedbackEntry {
+  id: string;
+  errorName: string;
+  reason: string;
+  mediaDevicesAvailable: boolean;
+  note: string;
+  createdAt: string;
+}
+
+interface CameraFeedbackRow {
+  id: string;
+  error_name: string;
+  reason: string;
+  media_devices_available: boolean;
+  note: string;
+  created_at: string;
+}
+
+function mapAccessRequestRow(row: AccessRequestRow): AccessRequestDoc {
+  return {
+    uid: row.uid,
+    name: row.name,
+    email: row.email,
+    info: row.info,
+    photoUrl: row.photo_url,
+    recordingUrl: row.recording_url,
+    status: row.status,
+    reviewedBy: row.reviewed_by,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapCameraFeedbackRow(row: CameraFeedbackRow): CameraFeedbackEntry {
+  return {
+    id: row.id,
+    errorName: row.error_name,
+    reason: row.reason,
+    mediaDevicesAvailable: row.media_devices_available,
+    note: row.note,
+    createdAt: row.created_at,
+  };
+}
+
+export async function syncUserProfile(uid: string, email: string): Promise<void> {
+  const supabase = getSupabaseClient();
+  const { error } = await supabase
+    .from('users')
+    .upsert({ uid, email }, { onConflict: 'uid' });
+  if (error) {
+    throw new Error(error.message || 'Failed to sync user profile');
   }
-  return (await res.json()) as AuthSessionInfo;
+}
+
+export async function checkUserIsAdmin(user: User): Promise<boolean> {
+  const emailVerified = Boolean(user.email_confirmed_at || user.confirmed_at);
+  if (isAdminEmail(user.email, emailVerified)) {
+    return true;
+  }
+  if (!isSupabaseConfigured) {
+    return false;
+  }
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('admins')
+    .select('uid')
+    .eq('uid', user.id)
+    .maybeSingle();
+
+  if (error) {
+    return false;
+  }
+  return Boolean(data);
 }
 
 export async function uploadMedia(
   kind: 'photo' | 'recording',
   blob: Blob,
 ): Promise<string> {
+  const token = await getAccessToken();
   const contentType =
     blob.type || (kind === 'photo' ? 'image/jpeg' : 'video/webm');
-  const res = await authFetch(`/api/media/upload?kind=${kind}`, {
+  const res = await fetch(`/api/media/upload?kind=${kind}`, {
     method: 'POST',
     headers: {
+      Authorization: `Bearer ${token}`,
       'Content-Type': contentType,
     },
     body: blob,
@@ -59,7 +136,12 @@ export async function fetchProtectedMediaObjectUrl(
   if (!mediaUrl.startsWith('/api/media/')) {
     throw new Error('Invalid media URL');
   }
-  const res = await authFetch(mediaUrl);
+  const token = await getAccessToken();
+  const res = await fetch(mediaUrl, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
   if (!res.ok) {
     throw new Error('Failed to load protected media');
   }
@@ -67,76 +149,115 @@ export async function fetchProtectedMediaObjectUrl(
   return URL.createObjectURL(blob);
 }
 
-export async function fetchMyAccessRequest(): Promise<AccessRequestDoc | null> {
-  const res = await authFetch('/api/access-requests/me');
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || 'Failed to load access status');
+export async function fetchMyAccessRequest(uid: string): Promise<AccessRequestDoc | null> {
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('access_requests')
+    .select('*')
+    .eq('uid', uid)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(error.message || 'Failed to load access status');
   }
-  const data = (await res.json()) as { request: AccessRequestDoc | null };
-  return data.request ?? null;
+  return data ? mapAccessRequestRow(data as AccessRequestRow) : null;
 }
 
 export async function submitAccessRequest(params: {
+  uid: string;
+  email: string;
   name: string;
   info: string;
   photoUrl: string;
   recordingUrl: string;
 }): Promise<AccessRequestDoc> {
-  const res = await authFetch('/api/access-requests', {
-    method: 'POST',
-    body: JSON.stringify({
-      name: params.name.trim().slice(0, 100),
-      info: params.info.trim().slice(0, 500),
-      photoUrl: params.photoUrl,
-      recordingUrl: params.recordingUrl,
-    }),
-  });
+  const supabase = getSupabaseClient();
+  const trimmedName = params.name.trim().slice(0, 100);
+  const trimmedInfo = params.info.trim().slice(0, 500);
 
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || 'Failed to submit verification request');
+  await syncUserProfile(params.uid, params.email);
+  const existing = await fetchMyAccessRequest(params.uid);
+
+  if (!existing) {
+    const { data, error } = await supabase
+      .from('access_requests')
+      .insert({
+        uid: params.uid,
+        email: params.email,
+        name: trimmedName,
+        info: trimmedInfo,
+        photo_url: params.photoUrl,
+        recording_url: params.recordingUrl,
+        status: 'pending',
+      })
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      throw new Error(error?.message || 'Failed to submit verification request');
+    }
+    return mapAccessRequestRow(data as AccessRequestRow);
   }
 
-  const data = (await res.json()) as { request: AccessRequestDoc };
-  return data.request;
+  if (existing.status !== 'rejected') {
+    throw new Error('Access request already exists and cannot be overwritten while pending or approved.');
+  }
+
+  const { data, error } = await supabase
+    .from('access_requests')
+    .update({
+      name: trimmedName,
+      info: trimmedInfo,
+      photo_url: params.photoUrl,
+      recording_url: params.recordingUrl,
+      status: 'pending',
+      updated_at: new Date().toISOString(),
+    })
+    .eq('uid', params.uid)
+    .select('*')
+    .single();
+
+  if (error || !data) {
+    throw new Error(error?.message || 'Failed to resubmit verification request');
+  }
+  return mapAccessRequestRow(data as AccessRequestRow);
 }
 
 export async function fetchAllAccessRequests(): Promise<AccessRequestDoc[]> {
-  const res = await authFetch('/api/admin/access-requests');
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || 'Failed to load access requests');
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('access_requests')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(50);
+
+  if (error) {
+    throw new Error(error.message || 'Failed to load access requests');
   }
-  const data = (await res.json()) as { requests?: AccessRequestDoc[] };
-  return data.requests ?? [];
+  return ((data ?? []) as AccessRequestRow[]).map(mapAccessRequestRow);
 }
 
 export async function reviewAccessRequest(
   requestId: string,
+  adminUid: string,
   decision: 'approved' | 'rejected',
 ): Promise<AccessRequestDoc> {
-  const res = await authFetch(`/api/admin/access-requests/${encodeURIComponent(requestId)}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ status: decision }),
-  });
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('access_requests')
+    .update({
+      status: decision,
+      reviewed_by: adminUid,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('uid', requestId)
+    .select('*')
+    .single();
 
-  if (!res.ok) {
-    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || 'Failed to update status');
+  if (error || !data) {
+    throw new Error(error?.message || 'Failed to update status');
   }
-
-  const data = (await res.json()) as { request: AccessRequestDoc };
-  return data.request;
-}
-
-export interface CameraFeedbackEntry {
-  id: string;
-  errorName: string;
-  reason: string;
-  mediaDevicesAvailable: boolean;
-  note: string;
-  createdAt: string;
+  return mapAccessRequestRow(data as AccessRequestRow);
 }
 
 export async function reportCameraBlockedFeedback(payload: {
@@ -145,21 +266,37 @@ export async function reportCameraBlockedFeedback(payload: {
   mediaDevicesAvailable: boolean;
   note?: string;
 }): Promise<void> {
-  const res = await fetch('/api/camera-feedback', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+  if (!isSupabaseConfigured) {
+    return;
+  }
+  const supabase = getSupabaseClient();
+  const id = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+  const { error } = await supabase.from('camera_feedback').insert({
+    id,
+    error_name: payload.errorName.trim().slice(0, 64) || 'UnknownError',
+    reason: payload.reason.trim().slice(0, 300),
+    media_devices_available: payload.mediaDevicesAvailable === true,
+    note: (payload.note ?? '').trim().slice(0, 300),
   });
-  if (!res.ok) {
-    throw new Error('Failed to send camera feedback to backend.');
+
+  if (error) {
+    throw new Error(error.message || 'Failed to send camera feedback.');
   }
 }
 
 export async function fetchCameraFeedback(): Promise<CameraFeedbackEntry[]> {
-  const res = await authFetch('/api/camera-feedback');
-  if (!res.ok) {
-    throw new Error('Failed to load camera feedback');
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('camera_feedback')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(30);
+
+  if (error) {
+    throw new Error(error.message || 'Failed to load camera feedback');
   }
-  const data = (await res.json()) as { feedback?: CameraFeedbackEntry[] };
-  return data.feedback ?? [];
+  return ((data ?? []) as CameraFeedbackRow[]).map(mapCameraFeedbackRow);
 }

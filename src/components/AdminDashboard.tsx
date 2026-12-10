@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { signOut, type User } from 'firebase/auth';
+import type { User } from '@supabase/supabase-js';
 import { AlertTriangle, Check, LogOut, ShieldCheck, X } from 'lucide-react';
-import { auth } from '../lib/firebase';
+import { getSupabaseClient, supabase } from '../lib/supabase';
 import {
   fetchAllAccessRequests,
   fetchCameraFeedback,
@@ -50,6 +50,31 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
   }, [loadRequests]);
 
   useEffect(() => {
+    if (!supabase) {
+      return;
+    }
+
+    const channel = supabase
+      .channel('admin-access-requests')
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'access_requests',
+        },
+        () => {
+          void loadRequests();
+        },
+      )
+      .subscribe();
+
+    return () => {
+      void supabase?.removeChannel(channel);
+    };
+  }, [loadRequests]);
+
+  useEffect(() => {
     let active = true;
     async function loadFeedback() {
       try {
@@ -65,13 +90,13 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
     return () => {
       active = false;
     };
-  }, [adminUser.uid]);
+  }, [adminUser.id]);
 
   const handleDecision = async (requestId: string, decision: 'approved' | 'rejected') => {
     setBusyId(requestId);
     setActionError(null);
     try {
-      const updated = await reviewAccessRequest(requestId, decision);
+      const updated = await reviewAccessRequest(requestId, adminUser.id, decision);
       setRequests((prev) =>
         prev.map((item) => (item.uid === requestId ? updated : item)),
       );
@@ -83,7 +108,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
   };
 
   const handleSignOut = async () => {
-    await signOut(auth);
+    await getSupabaseClient().auth.signOut();
     onResetToBook();
   };
 

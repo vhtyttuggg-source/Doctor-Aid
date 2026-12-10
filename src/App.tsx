@@ -3,39 +3,74 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth } from './lib/firebase';
-import { fetchAuthSession } from './services/accessService';
+import { useEffect, useRef, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
+import { checkUserIsAdmin, syncUserProfile } from './services/accessService';
 import { AccessStatusView } from './components/AccessStatusView';
 import { AdminDashboard } from './components/AdminDashboard';
 import { VerificationGateModal } from './components/VerificationGateModal';
 import {
   BOOK_PAGES,
-  COLOR_DURATION_MS,
-  canOpenSignIn,
   getNextBookColor,
   isAdminEmail,
+  isDoubleTap,
   type BookPageColor,
 } from './utils/bookGate';
 
 export default function App() {
-  const [authReady, setAuthReady] = useState(false);
+  const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
   const [user, setUser] = useState<User | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
 
   const [pageColor, setPageColor] = useState<BookPageColor>('neutral');
-  const [isCycling, setIsCycling] = useState(false);
   const [flipTick, setFlipTick] = useState(0);
   const [showSignInModal, setShowSignInModal] = useState(false);
+  const lastTapAtRef = useRef<number>(0);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+    if (!supabase) {
+      setAuthReady(true);
+      return;
+    }
+
+    let active = true;
+
+    void supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      const nextUser = data.session?.user ?? null;
       setUser(nextUser);
-      setIsAdmin(nextUser ? isAdminEmail(nextUser.email, nextUser.emailVerified) : false);
+      setIsAdmin(
+        nextUser
+          ? isAdminEmail(
+              nextUser.email,
+              Boolean(nextUser.email_confirmed_at || nextUser.confirmed_at),
+            )
+          : false,
+      );
       setAuthReady(true);
     });
-    return unsubscribe;
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      const nextUser = session?.user ?? null;
+      setUser(nextUser);
+      setIsAdmin(
+        nextUser
+          ? isAdminEmail(
+              nextUser.email,
+              Boolean(nextUser.email_confirmed_at || nextUser.confirmed_at),
+            )
+          : false,
+      );
+      setAuthReady(true);
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -43,52 +78,51 @@ export default function App() {
       return;
     }
     let active = true;
-    void fetchAuthSession()
-      .then((session) => {
+
+    if (user.email) {
+      void syncUserProfile(user.id, user.email).catch(() => {
+        // Non-fatal if profile sync retries on next request
+      });
+    }
+
+    void checkUserIsAdmin(user)
+      .then((adminFlag) => {
         if (active) {
-          setIsAdmin(session.isAdmin);
+          setIsAdmin(adminFlag);
         }
       })
       .catch(() => {
-        // Fallback to email check if session check fails temporarily
+        // Keep initial admin evaluation
       });
+
     return () => {
       active = false;
     };
   }, [authReady, user]);
 
-  useEffect(() => {
-    if (!isCycling || showSignInModal) {
-      return;
-    }
-
-    const timer = window.setTimeout(() => {
-      setPageColor((prev) => getNextBookColor(prev));
-      setFlipTick((t) => t + 1);
-    }, COLOR_DURATION_MS);
-
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [isCycling, pageColor, showSignInModal]);
-
   const resetToBook = () => {
-    setIsCycling(false);
+    lastTapAtRef.current = 0;
     setPageColor('neutral');
     setShowSignInModal(false);
   };
 
-  const handleBookClick = () => {
-    // Until the page shows red, clicking does nothing beyond starting the page-flip cycle.
-    if (canOpenSignIn(pageColor)) {
+  const handleBookTap = () => {
+    const now = Date.now();
+    if (isDoubleTap(lastTapAtRef.current, now)) {
+      lastTapAtRef.current = 0;
       setShowSignInModal(true);
       return;
     }
 
-    if (!isCycling) {
-      setPageColor(getNextBookColor('neutral'));
-      setFlipTick((t) => t + 1);
-      setIsCycling(true);
+    lastTapAtRef.current = now;
+    setPageColor((prev) => getNextBookColor(prev));
+    setFlipTick((t) => t + 1);
+  };
+
+  const handleBookDoubleClick = () => {
+    lastTapAtRef.current = 0;
+    if (!showSignInModal) {
+      setShowSignInModal(true);
     }
   };
 
@@ -108,10 +142,11 @@ export default function App() {
     >
       <button
         type="button"
-        onClick={handleBookClick}
+        onClick={handleBookTap}
+        onDoubleClick={handleBookDoubleClick}
         aria-label={currentSpec.label}
         data-testid="book-emoji"
-        className="w-64 h-64 sm:w-80 sm:h-80 flex items-center justify-center rounded-full focus:outline-none cursor-pointer"
+        className="w-64 h-64 sm:w-80 sm:h-80 flex items-center justify-center rounded-full focus:outline-none cursor-pointer touch-manipulation"
       >
         <span className="inline-block animate-book-float">
           <span
@@ -125,7 +160,7 @@ export default function App() {
         </span>
       </button>
 
-      {showSignInModal && canOpenSignIn(pageColor) && (
+      {showSignInModal && (
         <VerificationGateModal
           onClose={() => setShowSignInModal(false)}
           onSubmitted={() => setShowSignInModal(false)}
