@@ -18,6 +18,24 @@ import {
   type BookPageColor,
 } from './utils/bookGate';
 
+function extractAuthCallbackError(): string | null {
+  if (typeof window === 'undefined') return null;
+
+  const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+  const searchParams = new URLSearchParams(window.location.search);
+
+  const errorDesc =
+    hashParams.get('error_description') ||
+    searchParams.get('error_description') ||
+    hashParams.get('error') ||
+    searchParams.get('error');
+
+  if (!errorDesc) return null;
+
+  window.history.replaceState(null, '', window.location.pathname);
+  return errorDesc.replace(/\+/g, ' ');
+}
+
 export default function App() {
   const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
   const [user, setUser] = useState<User | null>(null);
@@ -26,9 +44,16 @@ export default function App() {
   const [pageColor, setPageColor] = useState<BookPageColor>('neutral');
   const [flipTick, setFlipTick] = useState(0);
   const [showSignInModal, setShowSignInModal] = useState(false);
+  const [authCallbackError, setAuthCallbackError] = useState<string | null>(null);
   const lastTapAtRef = useRef<number>(0);
 
   useEffect(() => {
+    const callbackError = extractAuthCallbackError();
+    if (callbackError) {
+      setAuthCallbackError(callbackError);
+      setShowSignInModal(true);
+    }
+
     if (!supabase) {
       setAuthReady(true);
       return;
@@ -53,7 +78,7 @@ export default function App() {
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
+    } = supabase.auth.onAuthStateChange((event, session) => {
       const nextUser = session?.user ?? null;
       setUser(nextUser);
       setIsAdmin(
@@ -65,6 +90,14 @@ export default function App() {
           : false,
       );
       setAuthReady(true);
+
+      if (
+        event === 'SIGNED_IN' &&
+        (window.location.hash.includes('access_token=') ||
+          window.location.search.includes('code='))
+      ) {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
     });
 
     return () => {
@@ -104,6 +137,7 @@ export default function App() {
     lastTapAtRef.current = 0;
     setPageColor('neutral');
     setShowSignInModal(false);
+    setAuthCallbackError(null);
   };
 
   const handleBookTap = () => {
@@ -162,8 +196,15 @@ export default function App() {
 
       {showSignInModal && (
         <VerificationGateModal
-          onClose={() => setShowSignInModal(false)}
-          onSubmitted={() => setShowSignInModal(false)}
+          initialError={authCallbackError}
+          onClose={() => {
+            setAuthCallbackError(null);
+            setShowSignInModal(false);
+          }}
+          onSubmitted={() => {
+            setAuthCallbackError(null);
+            setShowSignInModal(false);
+          }}
         />
       )}
     </main>

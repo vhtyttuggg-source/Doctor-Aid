@@ -124,6 +124,7 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
         <VerificationGateModal
           initialUser={{ uid: user.id, email: user.email || '' }}
           onClose={() => setShowResubmitModal(false)}
+          onSignOut={() => void handleSignOut()}
           onSubmitted={() => {
             setShowResubmitModal(false);
             void refreshStatus();

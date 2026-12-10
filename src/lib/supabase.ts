@@ -9,8 +9,17 @@ export class SupabaseNotConfiguredError extends Error {
   }
 }
 
-const rawUrl = (import.meta.env.VITE_SUPABASE_URL ?? '').trim();
-const rawAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY ?? '').trim();
+const rawUrl = (
+  import.meta.env.VITE_SUPABASE_URL ??
+  import.meta.env.NEXT_PUBLIC_SUPABASE_URL ??
+  ''
+).trim();
+const rawAnonKey = (
+  import.meta.env.VITE_SUPABASE_ANON_KEY ??
+  import.meta.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ??
+  import.meta.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ??
+  ''
+).trim();
 
 function isValidHttpUrl(value: string): boolean {
   if (!value) return false;
@@ -31,6 +40,7 @@ export const isSupabaseConfigured = isValidHttpUrl(rawUrl) && rawAnonKey.length 
 export const supabase: SupabaseClient | null = isSupabaseConfigured
   ? createClient(rawUrl, rawAnonKey, {
       auth: {
+        flowType: 'implicit',
         persistSession: true,
         autoRefreshToken: true,
         detectSessionInUrl: true,

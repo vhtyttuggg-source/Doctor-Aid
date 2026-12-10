@@ -54,13 +54,13 @@ export const requireAuth = async (
   }
 
   const user = data.user;
-  const emailVerified = Boolean(user.email_confirmed_at || user.confirmed_at);
-  if (!user.id || !user.email || !emailVerified || !ID_PATTERN.test(user.id)) {
-    res.status(401).json({ error: 'Verified email address is required' });
+  if (!user.id || !user.email || !ID_PATTERN.test(user.id)) {
+    res.status(401).json({ error: 'Valid authenticated email account is required' });
     return;
   }
 
-  let isAdmin = user.email === ADMIN_EMAIL;
+  const emailVerified = Boolean(user.email_confirmed_at || user.confirmed_at);
+  let isAdmin = user.email === ADMIN_EMAIL && emailVerified;
   if (!isAdmin) {
     const { data: adminRows } = await client
       .from('admins')

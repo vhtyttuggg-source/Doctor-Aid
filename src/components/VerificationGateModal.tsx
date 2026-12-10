@@ -2,7 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
+  KeyRound,
   Loader2,
+  LogOut,
+  Mail,
   ShieldAlert,
   ShieldCheck,
   Upload,
@@ -21,13 +24,19 @@ import { validateVerificationForm } from '../utils/bookGate';
 interface VerificationGateModalProps {
   onClose: () => void;
   onSubmitted: () => void;
+  onSignOut?: () => void;
   initialUser?: { uid: string; email: string } | null;
+  initialError?: string | null;
 }
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function VerificationGateModal({
   onClose,
   onSubmitted,
+  onSignOut,
   initialUser = null,
+  initialError = null,
 }: VerificationGateModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -53,8 +62,11 @@ export function VerificationGateModal({
   const [info, setInfo] = useState('');
   const [email, setEmail] = useState(initialUser?.email ?? '');
   const [password, setPassword] = useState('');
-  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [otpCode, setOtpCode] = useState('');
+  const [signInMethod, setSignInMethod] = useState<'magic' | 'password'>('magic');
+  const [passwordMode, setPasswordMode] = useState<'signin' | 'signup'>('signin');
   const [isAdminSignInMode, setIsAdminSignInMode] = useState(false);
+  const [magicLinkSentTo, setMagicLinkSentTo] = useState<string | null>(null);
 
   const [photoBlob, setPhotoBlob] = useState<Blob | null>(null);
   const [recordingBlob, setRecordingBlob] = useState<Blob | null>(null);
@@ -63,8 +75,14 @@ export function VerificationGateModal({
   const [recordSeconds, setRecordSeconds] = useState(0);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(initialError);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialError) {
+      setSubmitError(initialError);
+    }
+  }, [initialError]);
 
   const stopMediaStream = useCallback(() => {
     if (timerRef.current !== null) {
@@ -364,68 +382,146 @@ export function VerificationGateModal({
     hasRecording: Boolean(recordingBlob),
   });
 
-  const authenticateWithSupabase = async () => {
-    const supabase = getSupabaseClient();
-    const { data: sessionData } = await supabase.auth.getSession();
-    if (sessionData.session?.user) {
-      return sessionData.session.user;
-    }
-
-    const trimmedEmail = email.trim();
-    if (!trimmedEmail || !password) {
-      throw new Error('Email and password are required.');
-    }
-
-    if (authMode === 'signup') {
-      const { data, error } = await supabase.auth.signUp({
-        email: trimmedEmail,
-        password,
-      });
-      if (error) {
-        throw new Error(error.message);
-      }
-      if (!data.session?.user) {
-        setStatusNotice(
-          'Account created. Check your email to verify your address, then sign in.',
-        );
-        setAuthMode('signin');
-        return null;
-      }
-      return data.session.user;
-    }
-
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email: trimmedEmail,
-      password,
-    });
-    if (error) {
-      throw new Error(error.message);
-    }
-    if (!data.user) {
-      throw new Error('Unable to sign in with Supabase.');
-    }
-    return data.user;
-  };
-
-  const handleSubmitAndSignIn = async (e: React.FormEvent) => {
+  const handleSendMagicLink = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitError(null);
     setStatusNotice(null);
 
     if (!isSupabaseConfigured) {
       setSubmitError(
-        'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in environment variables.',
+        'Supabase is not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in .env.',
+      );
+      return;
+    }
+
+    const trimmedEmail = email.trim();
+    if (!EMAIL_PATTERN.test(trimmedEmail)) {
+      setSubmitError('Please enter a valid email address.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const supabase = getSupabaseClient();
+      const { error } = await supabase.auth.signInWithOtp({
+        email: trimmedEmail,
+        options: {
+          shouldCreateUser: true,
+          emailRedirectTo: window.location.origin,
+        },
+      });
+      if (error) {
+        throw new Error(error.message);
+      }
+      setMagicLinkSentTo(trimmedEmail);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : 'Unable to send magic link.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleVerifyOtpCode = async () => {
+    setSubmitError(null);
+    setStatusNotice(null);
+
+    const trimmedEmail = (magicLinkSentTo || email).trim();
+    const trimmedCode = otpCode.trim();
+    if (!EMAIL_PATTERN.test(trimmedEmail) || trimmedCode.length < 6) {
+      setSubmitError('Enter the verification code sent to your email.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const supabase = getSupabaseClient();
+      const { error } = await supabase.auth.verifyOtp({
+        email: trimmedEmail,
+        token: trimmedCode,
+        type: 'email',
+      });
+      if (error) {
+        throw new Error(error.message);
+      }
+      onSubmitted();
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : 'Invalid or expired verification code.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handlePasswordAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitError(null);
+    setStatusNotice(null);
+
+    if (!isSupabaseConfigured) {
+      setSubmitError(
+        'Supabase is not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in .env.',
+      );
+      return;
+    }
+
+    const trimmedEmail = email.trim();
+    if (!EMAIL_PATTERN.test(trimmedEmail)) {
+      setSubmitError('Please enter a valid email address.');
+      return;
+    }
+    if (password.length < 6) {
+      setSubmitError('Password must be at least 6 characters.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const supabase = getSupabaseClient();
+      if (passwordMode === 'signup' && !isAdminSignInMode) {
+        const { data, error } = await supabase.auth.signUp({
+          email: trimmedEmail,
+          password,
+          options: {
+            emailRedirectTo: window.location.origin,
+          },
+        });
+        if (error) {
+          throw new Error(error.message);
+        }
+        if (!data.session) {
+          setStatusNotice('Account created. Check your email to confirm, then sign in.');
+          setPasswordMode('signin');
+          return;
+        }
+      } else {
+        const { error } = await supabase.auth.signInWithPassword({
+          email: trimmedEmail,
+          password,
+        });
+        if (error) {
+          throw new Error(error.message);
+        }
+      }
+      onSubmitted();
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : 'Unable to sign in.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSubmitVerification = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitError(null);
+
+    if (!isSupabaseConfigured) {
+      setSubmitError(
+        'Supabase is not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in .env.',
       );
       return;
     }
 
     if (!validation.valid) {
       setSubmitError(validation.error || 'Please complete all required fields.');
-      return;
-    }
-
-    if (!initialUser && (!email.trim() || password.length < 6)) {
-      setSubmitError('Please enter a valid email and a password of at least 6 characters.');
       return;
     }
 
@@ -446,13 +542,14 @@ export function VerificationGateModal({
         uploadRecording = live.recording;
       }
 
-      const currentUser = await authenticateWithSupabase();
-      if (!currentUser) {
-        return;
-      }
+      const supabase = getSupabaseClient();
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      const currentUser = session?.user;
 
-      if (!currentUser.email) {
-        throw new Error('Verified email address is required.');
+      if (!currentUser || !currentUser.email) {
+        throw new Error('Your sign-in session expired. Please sign in again.');
       }
 
       if (await checkUserIsAdmin(currentUser)) {
@@ -478,52 +575,13 @@ export function VerificationGateModal({
       stopMediaStream();
       onSubmitted();
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'Unable to complete sign-in.');
+      setSubmitError(err instanceof Error ? err.message : 'Unable to submit verification.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleAdminSignIn = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSubmitError(null);
-    setStatusNotice(null);
-
-    if (!isSupabaseConfigured) {
-      setSubmitError(
-        'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in environment variables.',
-      );
-      return;
-    }
-
-    if (!email.trim() || !password) {
-      setSubmitError('Administrator email and password are required.');
-      return;
-    }
-
-    setIsSubmitting(true);
-    try {
-      const supabase = getSupabaseClient();
-      const { error } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
-        password,
-      });
-      if (error) {
-        throw new Error(error.message);
-      }
-      stopMediaStream();
-      onSubmitted();
-    } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'Admin sign-in failed.');
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const canSubmitUserForm =
-    validation.valid &&
-    isSupabaseConfigured &&
-    (Boolean(initialUser) || (email.trim().length > 0 && password.length >= 6));
+  const showVerificationStep = Boolean(initialUser);
 
   return (
     <div
@@ -538,16 +596,22 @@ export function VerificationGateModal({
             <span className="text-3xl leading-none" aria-hidden="true">📕</span>
             <div>
               <h2 id="gate-modal-title" className="text-lg font-semibold text-neutral-900">
-                {isAdminSignInMode ? 'Administrator Sign In' : 'Verification & Sign In'}
+                {showVerificationStep
+                  ? 'Complete Verification'
+                  : isAdminSignInMode
+                    ? 'Administrator Sign In'
+                    : 'Sign In'}
               </h2>
               <p className="text-xs text-neutral-600">
-                {isAdminSignInMode
-                  ? 'Sign in with your administrator Supabase account.'
-                  : 'Camera & recording access is required for admin approval before sign-in.'}
+                {showVerificationStep
+                  ? `Signed in as ${initialUser?.email}. Camera & recording access is required for admin approval.`
+                  : isAdminSignInMode
+                    ? 'Sign in with your administrator email via magic link or password.'
+                    : 'Sign in with a magic link or password, then complete camera verification.'}
               </p>
             </div>
           </div>
-          {!initialUser && (
+          {!initialUser ? (
             <button
               type="button"
               onClick={() => {
@@ -559,6 +623,20 @@ export function VerificationGateModal({
             >
               <X className="w-5 h-5" />
             </button>
+          ) : (
+            onSignOut && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopMediaStream();
+                  onSignOut();
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-neutral-200 text-xs font-medium text-neutral-600 hover:text-neutral-900 hover:bg-neutral-50 transition-colors cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign Out
+              </button>
+            )
           )}
         </div>
 
@@ -567,75 +645,232 @@ export function VerificationGateModal({
             role="alert"
             className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-800"
           >
-            Supabase is not configured. Set <code className="font-mono">VITE_SUPABASE_URL</code> and{' '}
-            <code className="font-mono">VITE_SUPABASE_ANON_KEY</code> in environment variables.
+            Supabase is not configured. Set <code className="font-mono">NEXT_PUBLIC_SUPABASE_URL</code> and{' '}
+            <code className="font-mono">NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY</code> in <code className="font-mono">.env</code>.
           </div>
         )}
 
-        {isAdminSignInMode ? (
-          <form onSubmit={handleAdminSignIn} className="space-y-4">
-            <div className="space-y-3">
-              <div>
-                <label htmlFor="admin-email" className="block text-xs font-medium text-neutral-700 mb-1">
-                  Admin Email
-                </label>
-                <input
-                  id="admin-email"
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  required
-                  placeholder="admin@example.com"
-                  className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="admin-password" className="block text-xs font-medium text-neutral-700 mb-1">
-                  Password
-                </label>
-                <input
-                  id="admin-password"
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  required
-                  placeholder="Enter password"
-                  className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
-                />
-              </div>
+        {!showVerificationStep ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-neutral-100" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={signInMethod === 'magic'}
+                onClick={() => {
+                  setSignInMethod('magic');
+                  setSubmitError(null);
+                  setStatusNotice(null);
+                }}
+                className={`flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                  signInMethod === 'magic'
+                    ? 'bg-white text-neutral-900 shadow-xs'
+                    : 'text-neutral-600 hover:text-neutral-900'
+                }`}
+              >
+                <Mail className="w-3.5 h-3.5" />
+                Magic Link
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={signInMethod === 'password'}
+                onClick={() => {
+                  setSignInMethod('password');
+                  setSubmitError(null);
+                  setStatusNotice(null);
+                }}
+                className={`flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                  signInMethod === 'password'
+                    ? 'bg-white text-neutral-900 shadow-xs'
+                    : 'text-neutral-600 hover:text-neutral-900'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                Password
+              </button>
             </div>
 
-            {submitError && (
-              <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
-                {submitError}
-              </p>
+            {signInMethod === 'magic' ? (
+              <form onSubmit={handleSendMagicLink} className="space-y-4">
+                <div>
+                  <label htmlFor="magic-email" className="block text-xs font-medium text-neutral-700 mb-1">
+                    {isAdminSignInMode ? 'Admin Email Address' : 'Email Address'}
+                  </label>
+                  <input
+                    id="magic-email"
+                    type="email"
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      if (magicLinkSentTo) {
+                        setMagicLinkSentTo(null);
+                      }
+                    }}
+                    required
+                    placeholder={isAdminSignInMode ? 'admin@example.com' : 'you@example.com'}
+                    className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                  />
+                </div>
+
+                {magicLinkSentTo && (
+                  <div
+                    role="status"
+                    className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2.5 text-xs text-emerald-900"
+                  >
+                    <div className="space-y-1">
+                      <p className="font-semibold flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700" />
+                        Magic link sent to {magicLinkSentTo}
+                      </p>
+                      <p className="text-emerald-800">
+                        Open your email and click the sign-in link (ensure your app URL is in Supabase Redirect URLs), or enter the 6-digit code below if included.
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={otpCode}
+                        onChange={(e) => setOtpCode(e.target.value)}
+                        maxLength={12}
+                        placeholder="6-digit code (optional)"
+                        aria-label="Email verification code"
+                        className="flex-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white text-xs text-neutral-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleVerifyOtpCode}
+                        disabled={otpCode.trim().length < 6 || isSubmitting}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        Verify Code
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {submitError && (
+                  <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                    {submitError}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={!isSupabaseConfigured || !EMAIL_PATTERN.test(email.trim()) || isSubmitting}
+                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  {isSubmitting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Mail className="w-4 h-4" />
+                  )}
+                  {magicLinkSentTo ? 'Resend Magic Link' : 'Send Magic Link'}
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handlePasswordAuth} className="space-y-4">
+                {!isAdminSignInMode && (
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-neutral-700">
+                      {passwordMode === 'signin' ? 'Sign in to your account' : 'Create a new account'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPasswordMode((m) => (m === 'signin' ? 'signup' : 'signin'));
+                        setSubmitError(null);
+                        setStatusNotice(null);
+                      }}
+                      className="font-medium text-red-600 hover:underline cursor-pointer"
+                    >
+                      {passwordMode === 'signin' ? 'Need an account? Sign up' : 'Already have an account? Sign in'}
+                    </button>
+                  </div>
+                )}
+
+                <div className="space-y-3">
+                  <div>
+                    <label htmlFor="pw-email" className="block text-xs font-medium text-neutral-700 mb-1">
+                      {isAdminSignInMode ? 'Admin Email Address' : 'Email Address'}
+                    </label>
+                    <input
+                      id="pw-email"
+                      type="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      required
+                      placeholder={isAdminSignInMode ? 'admin@example.com' : 'you@example.com'}
+                      className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="pw-password" className="block text-xs font-medium text-neutral-700 mb-1">
+                      Password
+                    </label>
+                    <input
+                      id="pw-password"
+                      type="password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      required
+                      minLength={6}
+                      placeholder="Minimum 6 characters"
+                      className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                    />
+                  </div>
+                </div>
+
+                {statusNotice && (
+                  <p role="status" className="text-xs text-emerald-700 font-medium bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
+                    {statusNotice}
+                  </p>
+                )}
+
+                {submitError && (
+                  <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                    {submitError}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={!isSupabaseConfigured || !EMAIL_PATTERN.test(email.trim()) || password.length < 6 || isSubmitting}
+                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                  {isAdminSignInMode
+                    ? 'Sign In as Admin'
+                    : passwordMode === 'signup'
+                      ? 'Create Account'
+                      : 'Sign In'}
+                </button>
+              </form>
             )}
 
-            <button
-              type="submit"
-              disabled={!isSupabaseConfigured || isSubmitting}
-              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-            >
-              {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
-              Sign In as Admin
-            </button>
-
-            <div className="pt-2 border-t border-neutral-100 flex justify-end">
+            <div className="pt-3 border-t border-neutral-100 flex items-center justify-between text-xs text-neutral-500">
+              <span>{isAdminSignInMode ? 'Regular user?' : 'Administrator?'}</span>
               <button
                 type="button"
                 onClick={() => {
-                  setIsAdminSignInMode(false);
+                  setIsAdminSignInMode((prev) => !prev);
                   setSubmitError(null);
+                  setStatusNotice(null);
+                  setMagicLinkSentTo(null);
                 }}
-                className="text-xs font-medium text-neutral-600 hover:text-neutral-900 cursor-pointer"
+                disabled={isSubmitting}
+                className="inline-flex items-center gap-1.5 font-medium text-neutral-700 hover:text-red-700 transition-colors cursor-pointer"
               >
-                Back to user verification
+                <ShieldCheck className="w-3.5 h-3.5" />
+                {isAdminSignInMode ? 'User Sign In' : 'Admin Sign In'}
               </button>
             </div>
-          </form>
+          </div>
         ) : (
-          <form onSubmit={handleSubmitAndSignIn} className="space-y-4">
+          <form onSubmit={handleSubmitVerification} className="space-y-4">
             <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-sm font-medium text-neutral-800">
@@ -653,7 +888,7 @@ export function VerificationGateModal({
               {!hasCameraAccess && !isFallbackMode && (
                 <div className="space-y-2.5">
                   <p className="text-xs text-neutral-600">
-                    Allow camera and microphone access, then enter your details to activate Sign In.
+                    Allow camera and microphone access, then enter your name and info to submit for approval.
                   </p>
                   <button
                     type="button"
@@ -720,7 +955,7 @@ export function VerificationGateModal({
                     )}
                   </div>
                   <p className="text-[11px] text-neutral-500">
-                    Camera verification is active. Fill in your details below to sign in.
+                    Camera verification is active. Fill in your details below to submit.
                   </p>
                 </div>
               )}
@@ -854,65 +1089,7 @@ export function VerificationGateModal({
                   className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500 resize-none"
                 />
               </div>
-
-              {!initialUser && (
-                <div className="pt-2 border-t border-neutral-100 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-neutral-700">
-                      {authMode === 'signin' ? 'Account Sign In' : 'Create Account'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAuthMode((m) => (m === 'signin' ? 'signup' : 'signin'));
-                        setSubmitError(null);
-                        setStatusNotice(null);
-                      }}
-                      className="text-xs font-medium text-red-600 hover:underline cursor-pointer"
-                    >
-                      {authMode === 'signin' ? 'Need an account? Sign up' : 'Already have an account? Sign in'}
-                    </button>
-                  </div>
-
-                  <div>
-                    <label htmlFor="user-email" className="block text-xs font-medium text-neutral-700 mb-1">
-                      Email Address
-                    </label>
-                    <input
-                      id="user-email"
-                      type="email"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      required
-                      placeholder="you@example.com"
-                      className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label htmlFor="user-password" className="block text-xs font-medium text-neutral-700 mb-1">
-                      Password
-                    </label>
-                    <input
-                      id="user-password"
-                      type="password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      required
-                      minLength={6}
-                      placeholder="Minimum 6 characters"
-                      className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
-                    />
-                  </div>
-                </div>
-              )}
             </div>
-
-            {statusNotice && (
-              <p role="status" className="text-xs text-emerald-700 font-medium bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
-                {statusNotice}
-              </p>
-            )}
 
             {submitError && (
               <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
@@ -922,32 +1099,13 @@ export function VerificationGateModal({
 
             <button
               type="submit"
-              disabled={!canSubmitUserForm || isSubmitting}
+              disabled={!validation.valid || !isSupabaseConfigured || isSubmitting}
               className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
             >
               {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
-              {authMode === 'signup' && !initialUser ? 'Create Account & Submit' : 'Sign In'}
+              Submit Verification
             </button>
           </form>
-        )}
-
-        {!initialUser && !isAdminSignInMode && (
-          <div className="pt-3 border-t border-neutral-100 flex items-center justify-between text-xs text-neutral-500">
-            <span>Administrator?</span>
-            <button
-              type="button"
-              onClick={() => {
-                setIsAdminSignInMode(true);
-                setSubmitError(null);
-                setStatusNotice(null);
-              }}
-              disabled={isSubmitting}
-              className="inline-flex items-center gap-1.5 font-medium text-neutral-700 hover:text-red-700 transition-colors cursor-pointer"
-            >
-              <ShieldCheck className="w-3.5 h-3.5" />
-              Admin Sign In
-            </button>
-          </div>
         )}
       </div>
     </div>
