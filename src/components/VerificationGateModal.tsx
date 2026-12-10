@@ -63,10 +63,10 @@ export function VerificationGateModal({
   const [email, setEmail] = useState(initialUser?.email ?? '');
   const [password, setPassword] = useState('');
   const [otpCode, setOtpCode] = useState('');
-  const [signInMethod, setSignInMethod] = useState<'magic' | 'password'>('magic');
+  const [signInMethod, setSignInMethod] = useState<'code' | 'password'>('code');
   const [passwordMode, setPasswordMode] = useState<'signin' | 'signup'>('signin');
   const [isAdminSignInMode, setIsAdminSignInMode] = useState(false);
-  const [magicLinkSentTo, setMagicLinkSentTo] = useState<string | null>(null);
+  const [codeSentTo, setCodeSentTo] = useState<string | null>(null);
 
   const [photoBlob, setPhotoBlob] = useState<Blob | null>(null);
   const [recordingBlob, setRecordingBlob] = useState<Blob | null>(null);
@@ -382,8 +382,7 @@ export function VerificationGateModal({
     hasRecording: Boolean(recordingBlob),
   });
 
-  const handleSendMagicLink = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const sendVerificationCode = async (targetEmail: string, isResend = false) => {
     setSubmitError(null);
     setStatusNotice(null);
 
@@ -394,7 +393,7 @@ export function VerificationGateModal({
       return;
     }
 
-    const trimmedEmail = email.trim();
+    const trimmedEmail = targetEmail.trim();
     if (!EMAIL_PATTERN.test(trimmedEmail)) {
       setSubmitError('Please enter a valid email address.');
       return;
@@ -407,26 +406,35 @@ export function VerificationGateModal({
         email: trimmedEmail,
         options: {
           shouldCreateUser: true,
-          emailRedirectTo: window.location.origin,
         },
       });
       if (error) {
         throw new Error(error.message);
       }
-      setMagicLinkSentTo(trimmedEmail);
+      setOtpCode('');
+      setCodeSentTo(trimmedEmail);
+      if (isResend) {
+        setStatusNotice(`A new verification code was sent to ${trimmedEmail}.`);
+      }
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'Unable to send magic link.');
+      setSubmitError(err instanceof Error ? err.message : 'Unable to send verification code.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleVerifyOtpCode = async () => {
+  const handleSendOtpCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await sendVerificationCode(email, false);
+  };
+
+  const handleVerifyOtpCode = async (e: React.FormEvent) => {
+    e.preventDefault();
     setSubmitError(null);
     setStatusNotice(null);
 
-    const trimmedEmail = (magicLinkSentTo || email).trim();
-    const trimmedCode = otpCode.trim();
+    const trimmedEmail = (codeSentTo || email).trim();
+    const trimmedCode = otpCode.replace(/\s+/g, '');
     if (!EMAIL_PATTERN.test(trimmedEmail) || trimmedCode.length < 6) {
       setSubmitError('Enter the verification code sent to your email.');
       return;
@@ -435,13 +443,16 @@ export function VerificationGateModal({
     setIsSubmitting(true);
     try {
       const supabase = getSupabaseClient();
-      const { error } = await supabase.auth.verifyOtp({
+      const { data, error } = await supabase.auth.verifyOtp({
         email: trimmedEmail,
         token: trimmedCode,
         type: 'email',
       });
       if (error) {
         throw new Error(error.message);
+      }
+      if (!data.session) {
+        throw new Error('Verification succeeded, but no active session was returned. Please retry.');
       }
       onSubmitted();
     } catch (err) {
@@ -606,8 +617,8 @@ export function VerificationGateModal({
                 {showVerificationStep
                   ? `Signed in as ${initialUser?.email}. Camera & recording access is required for admin approval.`
                   : isAdminSignInMode
-                    ? 'Sign in with your administrator email via magic link or password.'
-                    : 'Sign in with a magic link or password, then complete camera verification.'}
+                    ? 'Sign in with your administrator email using a verification code or password.'
+                    : 'Sign in with an email verification code or password, then complete camera verification.'}
               </p>
             </div>
           </div>
@@ -656,20 +667,20 @@ export function VerificationGateModal({
               <button
                 type="button"
                 role="tab"
-                aria-selected={signInMethod === 'magic'}
+                aria-selected={signInMethod === 'code'}
                 onClick={() => {
-                  setSignInMethod('magic');
+                  setSignInMethod('code');
                   setSubmitError(null);
                   setStatusNotice(null);
                 }}
                 className={`flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                  signInMethod === 'magic'
+                  signInMethod === 'code'
                     ? 'bg-white text-neutral-900 shadow-xs'
                     : 'text-neutral-600 hover:text-neutral-900'
                 }`}
               >
                 <Mail className="w-3.5 h-3.5" />
-                Magic Link
+                Email Code
               </button>
               <button
                 type="button"
@@ -691,85 +702,132 @@ export function VerificationGateModal({
               </button>
             </div>
 
-            {signInMethod === 'magic' ? (
-              <form onSubmit={handleSendMagicLink} className="space-y-4">
-                <div>
-                  <label htmlFor="magic-email" className="block text-xs font-medium text-neutral-700 mb-1">
-                    {isAdminSignInMode ? 'Admin Email Address' : 'Email Address'}
-                  </label>
-                  <input
-                    id="magic-email"
-                    type="email"
-                    value={email}
-                    onChange={(e) => {
-                      setEmail(e.target.value);
-                      if (magicLinkSentTo) {
-                        setMagicLinkSentTo(null);
-                      }
-                    }}
-                    required
-                    placeholder={isAdminSignInMode ? 'admin@example.com' : 'you@example.com'}
-                    className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
-                  />
-                </div>
+            {signInMethod === 'code' ? (
+              !codeSentTo ? (
+                <form onSubmit={handleSendOtpCode} className="space-y-4">
+                  <div>
+                    <label htmlFor="otp-email" className="block text-xs font-medium text-neutral-700 mb-1">
+                      {isAdminSignInMode ? 'Admin Email Address' : 'Email Address'}
+                    </label>
+                    <input
+                      id="otp-email"
+                      type="email"
+                      autoComplete="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      required
+                      placeholder={isAdminSignInMode ? 'admin@example.com' : 'you@example.com'}
+                      className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                    />
+                  </div>
 
-                {magicLinkSentTo && (
+                  {submitError && (
+                    <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                      {submitError}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={!isSupabaseConfigured || !EMAIL_PATTERN.test(email.trim()) || isSubmitting}
+                    className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    {isSubmitting ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Mail className="w-4 h-4" />
+                    )}
+                    Send Verification Code
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleVerifyOtpCode} className="space-y-4">
                   <div
                     role="status"
-                    className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2.5 text-xs text-emerald-900"
+                    className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-900 space-y-1"
                   >
-                    <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
                       <p className="font-semibold flex items-center gap-1.5">
                         <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700" />
-                        Magic link sent to {magicLinkSentTo}
+                        Code sent to {codeSentTo}
                       </p>
-                      <p className="text-emerald-800">
-                        Open your email and click the sign-in link (ensure your app URL is in Supabase Redirect URLs), or enter the 6-digit code below if included.
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        value={otpCode}
-                        onChange={(e) => setOtpCode(e.target.value)}
-                        maxLength={12}
-                        placeholder="6-digit code (optional)"
-                        aria-label="Email verification code"
-                        className="flex-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white text-xs text-neutral-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                      />
                       <button
                         type="button"
-                        onClick={handleVerifyOtpCode}
-                        disabled={otpCode.trim().length < 6 || isSubmitting}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-medium hover:bg-emerald-800 disabled:opacity-40 cursor-pointer"
+                        onClick={() => {
+                          setCodeSentTo(null);
+                          setOtpCode('');
+                          setSubmitError(null);
+                          setStatusNotice(null);
+                        }}
+                        disabled={isSubmitting}
+                        className="text-xs font-medium text-emerald-800 hover:underline cursor-pointer shrink-0"
                       >
-                        Verify Code
+                        Change email
                       </button>
                     </div>
+                    <p className="text-[11px] text-emerald-800">
+                      Enter the verification code from your email below. If your email only shows a link, set your Supabase Auth Magic Link template to display{' '}
+                      <code className="font-mono">{'{{ .Token }}'}</code>.
+                    </p>
                   </div>
-                )}
 
-                {submitError && (
-                  <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
-                    {submitError}
-                  </p>
-                )}
+                  <div>
+                    <label htmlFor="otp-code" className="block text-xs font-medium text-neutral-700 mb-1">
+                      Verification Code
+                    </label>
+                    <input
+                      id="otp-code"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      autoFocus
+                      value={otpCode}
+                      onChange={(e) => setOtpCode(e.target.value.replace(/\s+/g, ''))}
+                      minLength={6}
+                      maxLength={12}
+                      required
+                      placeholder="Enter 6-digit code"
+                      className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-center tracking-[0.25em] font-mono text-base text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                    />
+                  </div>
 
-                <button
-                  type="submit"
-                  disabled={!isSupabaseConfigured || !EMAIL_PATTERN.test(email.trim()) || isSubmitting}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                >
-                  {isSubmitting ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Mail className="w-4 h-4" />
+                  {statusNotice && (
+                    <p role="status" className="text-xs text-emerald-700 font-medium bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
+                      {statusNotice}
+                    </p>
                   )}
-                  {magicLinkSentTo ? 'Resend Magic Link' : 'Send Magic Link'}
-                </button>
-              </form>
+
+                  {submitError && (
+                    <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                      {submitError}
+                    </p>
+                  )}
+
+                  <div className="space-y-2">
+                    <button
+                      type="submit"
+                      disabled={!isSupabaseConfigured || otpCode.trim().length < 6 || isSubmitting}
+                      className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                    >
+                      {isSubmitting ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4" />
+                      )}
+                      Verify Code & Sign In
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void sendVerificationCode(codeSentTo, true)}
+                      disabled={!isSupabaseConfigured || isSubmitting}
+                      className="w-full py-2 rounded-xl border border-neutral-200 text-xs font-medium text-neutral-700 hover:bg-neutral-50 disabled:opacity-40 transition-colors cursor-pointer"
+                    >
+                      Resend Verification Code
+                    </button>
+                  </div>
+                </form>
+              )
             ) : (
               <form onSubmit={handlePasswordAuth} className="space-y-4">
                 {!isAdminSignInMode && (
@@ -859,7 +917,8 @@ export function VerificationGateModal({
                   setIsAdminSignInMode((prev) => !prev);
                   setSubmitError(null);
                   setStatusNotice(null);
-                  setMagicLinkSentTo(null);
+                  setCodeSentTo(null);
+                  setOtpCode('');
                 }}
                 disabled={isSubmitting}
                 className="inline-flex items-center gap-1.5 font-medium text-neutral-700 hover:text-red-700 transition-colors cursor-pointer"
