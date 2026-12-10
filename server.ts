@@ -4,6 +4,7 @@ import path from 'node:path';
 import 'dotenv/config';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
+import { createSupabaseServerClient } from './src/lib/supabaseServer.ts';
 import { ID_PATTERN, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
   DEFAULT_QUIZ_CONFIG,
@@ -68,6 +69,12 @@ function requireAdmin(req: AuthRequest, res: Response, next: NextFunction): void
   next();
 }
 
+function getRequestSupabaseClient(req: Request) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+  return token ? createSupabaseServerClient(token) : null;
+}
+
 function resolveUserFilePath(uid: string, filename: string): string | null {
   if (uid === 'admin-sounds' || !ID_PATTERN.test(uid) || !FILENAME_PATTERN.test(filename)) {
     return null;
@@ -94,7 +101,7 @@ function resolveSoundFilePath(filename: string): string | null {
   return filePath;
 }
 
-async function readQuizConfig(): Promise<QuizConfig> {
+async function readQuizConfigLocal(): Promise<QuizConfig> {
   try {
     const raw = await fs.promises.readFile(QUIZ_CONFIG_PATH, 'utf8');
     const parsed = JSON.parse(raw) as unknown;
@@ -103,12 +110,12 @@ async function readQuizConfig(): Promise<QuizConfig> {
       return validation.config;
     }
   } catch {
-    // Fall back to default quiz config if file does not exist yet
+    // Fall back to default quiz config
   }
   return DEFAULT_QUIZ_CONFIG;
 }
 
-async function writeQuizConfig(config: QuizConfig): Promise<void> {
+async function writeQuizConfigLocal(config: QuizConfig): Promise<void> {
   await fs.promises.mkdir(DATA_DIR, { recursive: true });
   const tempPath = `${QUIZ_CONFIG_PATH}.tmp`;
   await fs.promises.writeFile(tempPath, JSON.stringify(config, null, 2), 'utf8');
@@ -125,7 +132,7 @@ interface MediaInventoryItem {
   createdAt: string;
 }
 
-async function listAllMediaItems(): Promise<MediaInventoryItem[]> {
+async function listLocalMediaItems(): Promise<MediaInventoryItem[]> {
   const items: MediaInventoryItem[] = [];
   let entries: fs.Dirent[];
   try {
@@ -196,6 +203,17 @@ async function startServer() {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
+  app.get('/favicon.ico', (_req: Request, res: Response) => {
+    const svgPath = path.resolve(process.cwd(), 'public', 'favicon.svg');
+    if (fs.existsSync(svgPath)) {
+      res.setHeader('Content-Type', 'image/svg+xml');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.sendFile(svgPath);
+      return;
+    }
+    res.status(204).end();
+  });
+
   app.post(
     '/api/media/upload',
     requireAuth,
@@ -223,18 +241,55 @@ async function startServer() {
         return;
       }
 
-      const filename = `${kind}_${crypto.randomUUID().replace(/-/g, '')}${ext}`;
+      const rawLabel = typeof req.query.label === 'string' && kind === 'photo' ? req.query.label : '';
+      const slug = rawLabel
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 32);
+      const shortId = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+      const filename = slug ? `${kind}_${slug}_${shortId}${ext}` : `${kind}_${shortId}${ext}`;
+
       const filePath = resolveUserFilePath(user.uid, filename);
       if (!filePath) {
         res.status(400).json({ error: 'Invalid path' });
         return;
       }
 
-      await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-      await fs.promises.writeFile(filePath, req.body);
+      const createdAt = new Date().toISOString();
+      const id = `${user.uid}/${filename}`;
+      const sb = getRequestSupabaseClient(req);
+      let savedToDb = false;
+
+      if (sb) {
+        const { error: dbErr } = await sb.from('media_files').insert({
+          id,
+          uid: user.uid,
+          kind,
+          filename,
+          mime_type: rawContentType,
+          size_bytes: req.body.length,
+          data_base64: req.body.toString('base64'),
+          created_at: createdAt,
+        });
+        if (!dbErr) {
+          savedToDb = true;
+        }
+      }
+
+      if (!savedToDb) {
+        await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+        await fs.promises.writeFile(filePath, req.body);
+      }
 
       res.status(201).json({
+        id,
+        uid: user.uid,
+        filename,
+        kind,
         url: `/api/media/${user.uid}/${filename}`,
+        sizeBytes: req.body.length,
+        createdAt,
       });
     },
   );
@@ -245,6 +300,24 @@ async function startServer() {
     if (!filePath) {
       res.status(400).json({ error: 'Invalid sound path' });
       return;
+    }
+
+    const sb = getRequestSupabaseClient(req);
+    if (sb) {
+      const { data } = await sb
+        .from('media_files')
+        .select('mime_type, data_base64')
+        .eq('uid', 'admin-sounds')
+        .eq('filename', filename)
+        .maybeSingle();
+      if (data) {
+        const buf = Buffer.from((data as { data_base64: string }).data_base64, 'base64');
+        res.setHeader('Content-Type', (data as { mime_type: string }).mime_type || 'audio/mpeg');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.send(buf);
+        return;
+      }
     }
 
     try {
@@ -277,6 +350,27 @@ async function startServer() {
       return;
     }
 
+    const sb = getRequestSupabaseClient(req);
+    if (sb) {
+      const { data } = await sb
+        .from('media_files')
+        .select('mime_type, data_base64')
+        .eq('uid', uid)
+        .eq('filename', filename)
+        .maybeSingle();
+      if (data) {
+        const buf = Buffer.from((data as { data_base64: string }).data_base64, 'base64');
+        res.setHeader(
+          'Content-Type',
+          (data as { mime_type: string }).mime_type || 'application/octet-stream',
+        );
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.send(buf);
+        return;
+      }
+    }
+
     try {
       await fs.promises.access(filePath, fs.constants.R_OK);
     } catch {
@@ -292,8 +386,28 @@ async function startServer() {
     res.sendFile(filePath);
   });
 
-  app.get('/api/quiz', requireAuth, async (_req: AuthRequest, res: Response) => {
-    const config = await readQuizConfig();
+  app.get('/api/quiz', requireAuth, async (req: AuthRequest, res: Response) => {
+    const sb = getRequestSupabaseClient(req);
+    if (sb) {
+      const { data } = await sb
+        .from('quiz_configs')
+        .select('config, updated_at')
+        .eq('id', 'active')
+        .maybeSingle();
+      if (data && data.config) {
+        const validation = validateAndNormalizeQuizConfig(data.config);
+        if (validation.valid && validation.config) {
+          res.json({
+            ...validation.config,
+            updatedAt:
+              typeof data.updated_at === 'string' ? data.updated_at : validation.config.updatedAt,
+          });
+          return;
+        }
+      }
+    }
+
+    const config = await readQuizConfigLocal();
     res.json(config);
   });
 
@@ -309,13 +423,76 @@ async function startServer() {
         return;
       }
 
-      await writeQuizConfig(validation.config);
+      const sb = getRequestSupabaseClient(req);
+      let savedInDb = false;
+      if (sb) {
+        const { error: dbErr } = await sb.from('quiz_configs').upsert(
+          {
+            id: 'active',
+            config: validation.config,
+            updated_by: req.user!.uid,
+            updated_at: validation.config.updatedAt,
+          },
+          { onConflict: 'id' },
+        );
+        if (!dbErr) {
+          savedInDb = true;
+        }
+      }
+
+      if (!savedInDb) {
+        await writeQuizConfigLocal(validation.config);
+      }
+
       res.json(validation.config);
     },
   );
 
-  app.get('/api/admin/media', requireAuth, requireAdmin, async (_req: AuthRequest, res: Response) => {
-    const items = await listAllMediaItems();
+  app.get('/api/admin/media', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
+    const sb = getRequestSupabaseClient(req);
+    const mergedMap = new Map<string, MediaInventoryItem>();
+
+    if (sb) {
+      const { data, error } = await sb
+        .from('media_files')
+        .select('id, uid, kind, filename, size_bytes, created_at')
+        .order('created_at', { ascending: false })
+        .limit(200);
+      if (!error && Array.isArray(data)) {
+        for (const row of data as Array<{
+          id: string;
+          uid: string;
+          kind: 'photo' | 'recording' | 'sound';
+          filename: string;
+          size_bytes: number;
+          created_at: string;
+        }>) {
+          mergedMap.set(row.id, {
+            id: row.id,
+            uid: row.uid,
+            filename: row.filename,
+            kind: row.kind,
+            url:
+              row.kind === 'sound'
+                ? `/api/media/sounds/${row.filename}`
+                : `/api/media/${row.uid}/${row.filename}`,
+            sizeBytes: row.size_bytes,
+            createdAt: row.created_at,
+          });
+        }
+      }
+    }
+
+    const localItems = await listLocalMediaItems();
+    for (const item of localItems) {
+      if (!mergedMap.has(item.id)) {
+        mergedMap.set(item.id, item);
+      }
+    }
+
+    const items = Array.from(mergedMap.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
     res.json({ items });
   });
 
@@ -367,17 +544,40 @@ async function startServer() {
         return;
       }
 
-      await fs.promises.mkdir(ADMIN_SOUNDS_DIR, { recursive: true });
-      await fs.promises.writeFile(filePath, req.body);
+      const createdAt = new Date().toISOString();
+      const id = `admin-sounds/${filename}`;
+      const sb = getRequestSupabaseClient(req);
+      let savedToDb = false;
+
+      if (sb) {
+        const { error: dbErr } = await sb.from('media_files').insert({
+          id,
+          uid: 'admin-sounds',
+          kind: 'sound',
+          filename,
+          mime_type: rawContentType === 'video/webm' ? 'audio/webm' : rawContentType,
+          size_bytes: req.body.length,
+          data_base64: req.body.toString('base64'),
+          created_at: createdAt,
+        });
+        if (!dbErr) {
+          savedToDb = true;
+        }
+      }
+
+      if (!savedToDb) {
+        await fs.promises.mkdir(ADMIN_SOUNDS_DIR, { recursive: true });
+        await fs.promises.writeFile(filePath, req.body);
+      }
 
       res.status(201).json({
-        id: `admin-sounds/${filename}`,
+        id,
         uid: 'admin-sounds',
         filename,
         kind: 'sound',
         url: `/api/media/sounds/${filename}`,
         sizeBytes: req.body.length,
-        createdAt: new Date().toISOString(),
+        createdAt,
       });
     },
   );
@@ -396,18 +596,59 @@ async function startServer() {
       return;
     }
 
+    let deletedAnywhere = false;
+    const sb = getRequestSupabaseClient(req);
+    if (sb) {
+      const { error: dbErr } = await sb
+        .from('media_files')
+        .delete()
+        .eq('uid', uid)
+        .eq('filename', filename);
+      if (!dbErr) {
+        deletedAnywhere = true;
+      }
+    }
+
     try {
       await fs.promises.unlink(filePath);
+      deletedAnywhere = true;
     } catch {
+      // File may only exist in Supabase DB
+    }
+
+    if (!deletedAnywhere) {
       res.status(404).json({ error: 'Media file not found' });
       return;
     }
 
     if (uid === 'admin-sounds') {
       const targetUrl = `/api/media/sounds/${filename}`;
-      const currentQuiz = await readQuizConfig();
+      if (sb) {
+        const { data } = await sb
+          .from('quiz_configs')
+          .select('config')
+          .eq('id', 'active')
+          .maybeSingle();
+        if (data && data.config) {
+          const parsed = validateAndNormalizeQuizConfig(data.config);
+          if (parsed.valid && parsed.config && parsed.config.timerSoundUrl === targetUrl) {
+            await sb
+              .from('quiz_configs')
+              .update({
+                config: {
+                  ...parsed.config,
+                  timerSoundUrl: null,
+                  updatedAt: new Date().toISOString(),
+                },
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', 'active');
+          }
+        }
+      }
+      const currentQuiz = await readQuizConfigLocal();
       if (currentQuiz.timerSoundUrl === targetUrl) {
-        await writeQuizConfig({
+        await writeQuizConfigLocal({
           ...currentQuiz,
           timerSoundUrl: null,
           updatedAt: new Date().toISOString(),

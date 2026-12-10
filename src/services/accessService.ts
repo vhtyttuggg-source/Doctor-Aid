@@ -1,7 +1,11 @@
 import type { User } from '@supabase/supabase-js';
 import { getAccessToken, getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
 import { isAdminEmail } from '../utils/bookGate';
-import type { QuizConfig } from '../utils/quizConfig';
+import {
+  DEFAULT_QUIZ_CONFIG,
+  validateAndNormalizeQuizConfig,
+  type QuizConfig,
+} from '../utils/quizConfig';
 
 export type AccessStatus = 'pending' | 'approved' | 'rejected';
 
@@ -47,6 +51,102 @@ interface CameraFeedbackRow {
   media_devices_available: boolean;
   note: string;
   created_at: string;
+}
+
+export interface UserDirectoryEntry {
+  uid: string;
+  email: string;
+  createdAt: string | null;
+}
+
+export interface AdminMediaItem {
+  id: string;
+  uid: string;
+  filename: string;
+  kind: 'photo' | 'recording' | 'sound';
+  url: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+const PHOTO_MIME_EXT: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+};
+
+const RECORDING_MIME_EXT: Record<string, string> = {
+  'video/webm': '.webm',
+  'audio/webm': '.webm',
+  'video/mp4': '.mp4',
+};
+
+const SOUND_MIME_EXT: Record<string, string> = {
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/wave': '.wav',
+  'audio/ogg': '.ogg',
+  'audio/webm': '.webm',
+  'video/webm': '.webm',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/aac': '.aac',
+};
+
+function generateClientFilename(
+  kind: 'photo' | 'recording' | 'sound',
+  ext: string,
+  label = '',
+): string {
+  const slug = label
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  const shortId =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  return slug ? `${kind}_${slug}_${shortId}${ext}` : `${kind}_${shortId}${ext}`;
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Unable to read media bytes.'));
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.readAsDataURL(blob);
+  });
+}
+
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType });
+}
+
+function parseMediaRoute(mediaUrl: string): { uid: string; filename: string } | null {
+  const soundMatch = /^\/api\/media\/sounds\/([^/?#]+)$/.exec(mediaUrl);
+  if (soundMatch) {
+    return { uid: 'admin-sounds', filename: decodeURIComponent(soundMatch[1]) };
+  }
+  const userMatch = /^\/api\/media\/([^/?#]+)\/([^/?#]+)$/.exec(mediaUrl);
+  if (userMatch) {
+    return {
+      uid: decodeURIComponent(userMatch[1]),
+      filename: decodeURIComponent(userMatch[2]),
+    };
+  }
+  return null;
 }
 
 function mapAccessRequestRow(row: AccessRequestRow): AccessRequestDoc {
@@ -106,18 +206,66 @@ export async function checkUserIsAdmin(user: User): Promise<boolean> {
   return Boolean(data);
 }
 
-export async function uploadMedia(
+async function uploadMediaItemInternal(
   kind: 'photo' | 'recording',
   blob: Blob,
-): Promise<string> {
+  label?: string,
+): Promise<AdminMediaItem> {
+  const rawContentType = (blob.type || (kind === 'photo' ? 'image/jpeg' : 'video/webm'))
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  const ext = kind === 'photo' ? PHOTO_MIME_EXT[rawContentType] || '.jpg' : RECORDING_MIME_EXT[rawContentType] || '.webm';
+
+  if (isSupabaseConfigured) {
+    const supabase = getSupabaseClient();
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const uid = session?.user?.id;
+
+    if (uid) {
+      const filename = generateClientFilename(kind, ext, kind === 'photo' ? label : '');
+      const id = `${uid}/${filename}`;
+      const createdAt = new Date().toISOString();
+      const base64 = await blobToBase64(blob);
+
+      const { error } = await supabase.from('media_files').insert({
+        id,
+        uid,
+        kind,
+        filename,
+        mime_type: rawContentType,
+        size_bytes: blob.size,
+        data_base64: base64,
+        created_at: createdAt,
+      });
+
+      if (!error) {
+        return {
+          id,
+          uid,
+          filename,
+          kind,
+          url: `/api/media/${uid}/${filename}`,
+          sizeBytes: blob.size,
+          createdAt,
+        };
+      }
+
+      if (error.code !== 'PGRST205') {
+        throw new Error(error.message || `Failed to save ${kind}`);
+      }
+    }
+  }
+
   const token = await getAccessToken();
-  const contentType =
-    blob.type || (kind === 'photo' ? 'image/jpeg' : 'video/webm');
-  const res = await fetch(`/api/media/upload?kind=${kind}`, {
+  const query = label && kind === 'photo' ? `&label=${encodeURIComponent(label)}` : '';
+  const res = await fetch(`/api/media/upload?kind=${kind}${query}`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
-      'Content-Type': contentType,
+      'Content-Type': rawContentType,
     },
     body: blob,
   });
@@ -127,8 +275,20 @@ export async function uploadMedia(
     throw new Error(errBody.error || `Failed to upload ${kind}`);
   }
 
-  const data = (await res.json()) as { url: string };
-  return data.url;
+  return (await res.json()) as AdminMediaItem;
+}
+
+export async function uploadMedia(
+  kind: 'photo' | 'recording',
+  blob: Blob,
+  label?: string,
+): Promise<string> {
+  const item = await uploadMediaItemInternal(kind, blob, label);
+  return item.url;
+}
+
+export async function uploadAdminPhoto(blob: Blob, label?: string): Promise<AdminMediaItem> {
+  return uploadMediaItemInternal('photo', blob, label);
 }
 
 export async function fetchProtectedMediaObjectUrl(
@@ -137,6 +297,25 @@ export async function fetchProtectedMediaObjectUrl(
   if (!mediaUrl.startsWith('/api/media/')) {
     throw new Error('Invalid media URL');
   }
+
+  if (isSupabaseConfigured) {
+    const parsed = parseMediaRoute(mediaUrl);
+    if (parsed) {
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase
+        .from('media_files')
+        .select('mime_type, data_base64')
+        .eq('uid', parsed.uid)
+        .eq('filename', parsed.filename)
+        .maybeSingle();
+
+      if (!error && data) {
+        const row = data as { mime_type: string; data_base64: string };
+        return URL.createObjectURL(base64ToBlob(row.data_base64, row.mime_type));
+      }
+    }
+  }
+
   const token = await getAccessToken();
   const res = await fetch(mediaUrl, {
     headers: {
@@ -288,22 +467,6 @@ export async function reportCameraBlockedFeedback(payload: {
   }
 }
 
-export interface UserDirectoryEntry {
-  uid: string;
-  email: string;
-  createdAt: string | null;
-}
-
-export interface AdminMediaItem {
-  id: string;
-  uid: string;
-  filename: string;
-  kind: 'photo' | 'recording' | 'sound';
-  url: string;
-  sizeBytes: number;
-  createdAt: string;
-}
-
 export async function fetchAllUsers(): Promise<UserDirectoryEntry[]> {
   const supabase = getSupabaseClient();
   const { data, error } = await supabase
@@ -343,6 +506,43 @@ export async function deleteAccessRequest(uid: string): Promise<void> {
 }
 
 export async function fetchAdminMedia(): Promise<AdminMediaItem[]> {
+  if (isSupabaseConfigured) {
+    const supabase = getSupabaseClient();
+    const { data, error } = await supabase
+      .from('media_files')
+      .select('id, uid, kind, filename, size_bytes, created_at')
+      .order('created_at', { ascending: false })
+      .limit(200);
+
+    if (!error && Array.isArray(data)) {
+      return (
+        data as Array<{
+          id: string;
+          uid: string;
+          kind: 'photo' | 'recording' | 'sound';
+          filename: string;
+          size_bytes: number;
+          created_at: string;
+        }>
+      ).map((row) => ({
+        id: row.id,
+        uid: row.uid,
+        filename: row.filename,
+        kind: row.kind,
+        url:
+          row.kind === 'sound'
+            ? `/api/media/sounds/${row.filename}`
+            : `/api/media/${row.uid}/${row.filename}`,
+        sizeBytes: row.size_bytes,
+        createdAt: row.created_at,
+      }));
+    }
+
+    if (error && error.code !== 'PGRST205') {
+      throw new Error(error.message || 'Failed to load media library');
+    }
+  }
+
   const token = await getAccessToken();
   const res = await fetch('/api/admin/media', {
     headers: {
@@ -358,14 +558,51 @@ export async function fetchAdminMedia(): Promise<AdminMediaItem[]> {
 }
 
 export async function uploadAdminSound(file: Blob, label?: string): Promise<AdminMediaItem> {
+  const rawContentType = (file.type || 'audio/mpeg').split(';')[0].trim().toLowerCase();
+  const ext = SOUND_MIME_EXT[rawContentType];
+
+  if (isSupabaseConfigured && ext) {
+    const supabase = getSupabaseClient();
+    const filename = generateClientFilename('sound', ext, label);
+    const id = `admin-sounds/${filename}`;
+    const createdAt = new Date().toISOString();
+    const base64 = await blobToBase64(file);
+
+    const { error } = await supabase.from('media_files').insert({
+      id,
+      uid: 'admin-sounds',
+      kind: 'sound',
+      filename,
+      mime_type: rawContentType === 'video/webm' ? 'audio/webm' : rawContentType,
+      size_bytes: file.size,
+      data_base64: base64,
+      created_at: createdAt,
+    });
+
+    if (!error) {
+      return {
+        id,
+        uid: 'admin-sounds',
+        filename,
+        kind: 'sound',
+        url: `/api/media/sounds/${filename}`,
+        sizeBytes: file.size,
+        createdAt,
+      };
+    }
+
+    if (error.code !== 'PGRST205') {
+      throw new Error(error.message || 'Failed to upload sound');
+    }
+  }
+
   const token = await getAccessToken();
-  const contentType = file.type || 'audio/mpeg';
   const query = label ? `?label=${encodeURIComponent(label)}` : '';
   const res = await fetch(`/api/admin/sounds/upload${query}`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
-      'Content-Type': contentType,
+      'Content-Type': rawContentType,
     },
     body: file,
   });
@@ -379,6 +616,38 @@ export async function uploadAdminSound(file: Blob, label?: string): Promise<Admi
 }
 
 export async function deleteAdminMedia(uid: string, filename: string): Promise<void> {
+  if (isSupabaseConfigured) {
+    const supabase = getSupabaseClient();
+    const { error } = await supabase
+      .from('media_files')
+      .delete()
+      .eq('uid', uid)
+      .eq('filename', filename);
+
+    if (!error) {
+      if (uid === 'admin-sounds') {
+        const targetUrl = `/api/media/sounds/${filename}`;
+        const currentQuiz = await fetchQuizConfig().catch(() => null);
+        if (currentQuiz && currentQuiz.timerSoundUrl === targetUrl) {
+          await saveQuizConfig({
+            title: currentQuiz.title,
+            description: currentQuiz.description,
+            timerEnabled: currentQuiz.timerEnabled,
+            timerMode: currentQuiz.timerMode,
+            timerSeconds: currentQuiz.timerSeconds,
+            timerSoundUrl: null,
+            questions: currentQuiz.questions,
+          }).catch(() => {});
+        }
+      }
+      return;
+    }
+
+    if (error.code !== 'PGRST205') {
+      throw new Error(error.message || 'Failed to delete media file');
+    }
+  }
+
   const token = await getAccessToken();
   const res = await fetch(
     `/api/admin/media/${encodeURIComponent(uid)}/${encodeURIComponent(filename)}`,
@@ -397,6 +666,35 @@ export async function deleteAdminMedia(uid: string, filename: string): Promise<v
 }
 
 export async function fetchQuizConfig(): Promise<QuizConfig> {
+  if (isSupabaseConfigured) {
+    const supabase = getSupabaseClient();
+    const { data, error } = await supabase
+      .from('quiz_configs')
+      .select('config, updated_at')
+      .eq('id', 'active')
+      .maybeSingle();
+
+    if (!error) {
+      if (data && data.config) {
+        const validation = validateAndNormalizeQuizConfig(data.config);
+        if (validation.valid && validation.config) {
+          return {
+            ...validation.config,
+            updatedAt:
+              typeof data.updated_at === 'string'
+                ? data.updated_at
+                : validation.config.updatedAt,
+          };
+        }
+      }
+      return DEFAULT_QUIZ_CONFIG;
+    }
+
+    if (error.code !== 'PGRST205') {
+      throw new Error(error.message || 'Failed to load quiz configuration');
+    }
+  }
+
   const token = await getAccessToken();
   const res = await fetch('/api/quiz', {
     headers: {
@@ -411,6 +709,43 @@ export async function fetchQuizConfig(): Promise<QuizConfig> {
 }
 
 export async function saveQuizConfig(config: Omit<QuizConfig, 'updatedAt'>): Promise<QuizConfig> {
+  const payload: QuizConfig = {
+    ...config,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (isSupabaseConfigured) {
+    const supabase = getSupabaseClient();
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+
+    const { data, error } = await supabase
+      .from('quiz_configs')
+      .upsert(
+        {
+          id: 'active',
+          config: payload,
+          updated_by: session?.user?.id ?? null,
+          updated_at: payload.updatedAt,
+        },
+        { onConflict: 'id' },
+      )
+      .select('updated_at')
+      .single();
+
+    if (!error) {
+      return {
+        ...payload,
+        updatedAt: typeof data?.updated_at === 'string' ? data.updated_at : payload.updatedAt,
+      };
+    }
+
+    if (error.code !== 'PGRST205') {
+      throw new Error(error.message || 'Failed to save quiz configuration');
+    }
+  }
+
   const token = await getAccessToken();
   const res = await fetch('/api/admin/quiz', {
     method: 'PUT',

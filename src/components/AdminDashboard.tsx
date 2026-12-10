@@ -29,6 +29,7 @@ import {
   fetchQuizConfig,
   reviewAccessRequest,
   saveQuizConfig,
+  uploadAdminPhoto,
   uploadAdminSound,
   type AccessRequestDoc,
   type AccessStatus,
@@ -198,6 +199,12 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
   const handleUploadSound = async (file: File, label: string) => {
     setActionError(null);
     const created = await uploadAdminSound(file, label);
+    setMediaItems((prev) => [created, ...prev]);
+  };
+
+  const handleUploadAdminPhoto = async (blob: Blob, label: string) => {
+    setActionError(null);
+    const created = await uploadAdminPhoto(blob, label);
     setMediaItems((prev) => [created, ...prev]);
   };
 
@@ -803,6 +810,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
               requestsByUid={requestsByUid}
               usersByUid={usersByUid}
               busyActionId={busyActionId}
+              onUploadPhoto={handleUploadAdminPhoto}
               onDeleteMedia={handleDeleteMedia}
               onDecision={handleDecision}
             />

@@ -150,3 +150,72 @@ create policy "camera_feedback_select_admin"
   on public.camera_feedback for select
   to authenticated
   using (public.is_admin());
+
+create table if not exists public.media_files (
+  id text primary key,
+  uid text not null,
+  kind text not null check (kind in ('photo', 'recording', 'sound')),
+  filename text not null,
+  mime_type text not null,
+  size_bytes integer not null check (size_bytes > 0 and size_bytes <= 15728640),
+  data_base64 text not null,
+  created_at timestamptz not null default now(),
+  unique (uid, filename)
+);
+
+create index if not exists media_files_created_at_idx
+  on public.media_files (created_at desc);
+
+alter table public.media_files enable row level security;
+
+drop policy if exists "media_files_select_authorized" on public.media_files;
+create policy "media_files_select_authorized"
+  on public.media_files for select
+  to authenticated
+  using (auth.uid()::text = uid or kind = 'sound' or public.is_admin());
+
+drop policy if exists "media_files_insert_own_or_admin" on public.media_files;
+create policy "media_files_insert_own_or_admin"
+  on public.media_files for insert
+  to authenticated
+  with check (
+    (auth.uid()::text = uid and kind in ('photo', 'recording'))
+    or public.is_admin()
+  );
+
+drop policy if exists "media_files_delete_own_or_admin" on public.media_files;
+create policy "media_files_delete_own_or_admin"
+  on public.media_files for delete
+  to authenticated
+  using (
+    public.is_admin()
+    or (auth.uid()::text = uid and kind in ('photo', 'recording'))
+  );
+
+create table if not exists public.quiz_configs (
+  id text primary key,
+  config jsonb not null,
+  updated_by text,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.quiz_configs enable row level security;
+
+drop policy if exists "quiz_configs_select_authenticated" on public.quiz_configs;
+create policy "quiz_configs_select_authenticated"
+  on public.quiz_configs for select
+  to authenticated
+  using (true);
+
+drop policy if exists "quiz_configs_insert_admin" on public.quiz_configs;
+create policy "quiz_configs_insert_admin"
+  on public.quiz_configs for insert
+  to authenticated
+  with check (public.is_admin());
+
+drop policy if exists "quiz_configs_update_admin" on public.quiz_configs;
+create policy "quiz_configs_update_admin"
+  on public.quiz_configs for update
+  to authenticated
+  using (public.is_admin())
+  with check (public.is_admin());

@@ -1,11 +1,13 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Camera,
   Check,
   Download,
   Eye,
   Image as ImageIcon,
   Loader2,
   Music,
+  RotateCcw,
   Search,
   Trash2,
   Upload,
@@ -31,6 +33,7 @@ interface PicturesPanelProps {
   requestsByUid: Map<string, AccessRequestDoc>;
   usersByUid: Map<string, UserDirectoryEntry>;
   busyActionId: string | null;
+  onUploadPhoto: (blob: Blob, label: string) => Promise<void>;
   onDeleteMedia: (uid: string, filename: string) => Promise<void>;
   onDecision: (uid: string, decision: 'approved' | 'rejected') => Promise<void>;
 }
@@ -40,6 +43,7 @@ export function PicturesPanel({
   requestsByUid,
   usersByUid,
   busyActionId,
+  onUploadPhoto,
   onDeleteMedia,
   onDecision,
 }: PicturesPanelProps) {
@@ -47,6 +51,155 @@ export function PicturesPanel({
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [previewItem, setPreviewItem] = useState<AdminMediaItem | null>(null);
+
+  const [showCameraModal, setShowCameraModal] = useState(false);
+  const [cameraStarting, setCameraStarting] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [cameraActive, setCameraActive] = useState(false);
+  const [capturedBlob, setCapturedBlob] = useState<Blob | null>(null);
+  const [capturedUrl, setCapturedUrl] = useState<string | null>(null);
+  const [photoLabel, setPhotoLabel] = useState('');
+  const [savingPhoto, setSavingPhoto] = useState(false);
+  const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+
+  const stopAdminCamera = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+  }, []);
+
+  const startAdminCamera = useCallback(async () => {
+    setCameraError(null);
+    setCameraStarting(true);
+    setCapturedBlob(null);
+    if (capturedUrl) {
+      URL.revokeObjectURL(capturedUrl);
+      setCapturedUrl(null);
+    }
+
+    try {
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        throw new Error('Camera access is unavailable in this browser context.');
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      streamRef.current = stream;
+      setCameraActive(true);
+    } catch (err) {
+      setCameraError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Camera permission was denied. Allow camera access or upload an image file.',
+      );
+      setCameraActive(false);
+    } finally {
+      setCameraStarting(false);
+    }
+  }, [capturedUrl]);
+
+  useEffect(() => {
+    if (!cameraActive || !videoRef.current || !streamRef.current) {
+      return;
+    }
+    videoRef.current.srcObject = streamRef.current;
+    void videoRef.current.play().catch(() => {});
+  }, [cameraActive]);
+
+  useEffect(() => {
+    return () => {
+      stopAdminCamera();
+      if (capturedUrl) {
+        URL.revokeObjectURL(capturedUrl);
+      }
+    };
+  }, [stopAdminCamera, capturedUrl]);
+
+  const handleOpenCamera = () => {
+    setShowCameraModal(true);
+    setPhotoLabel('');
+    void startAdminCamera();
+  };
+
+  const handleCloseCamera = () => {
+    stopAdminCamera();
+    if (capturedUrl) {
+      URL.revokeObjectURL(capturedUrl);
+      setCapturedUrl(null);
+    }
+    setCapturedBlob(null);
+    setCameraError(null);
+    setShowCameraModal(false);
+  };
+
+  const handleCaptureFrame = async () => {
+    const video = videoRef.current;
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+      setCameraError('Camera stream is still warming up. Please try again.');
+      return;
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    const blob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((res) => resolve(res), 'image/jpeg', 0.88);
+    });
+    if (!blob || blob.size === 0) {
+      setCameraError('Could not capture frame from camera.');
+      return;
+    }
+
+    stopAdminCamera();
+    if (capturedUrl) {
+      URL.revokeObjectURL(capturedUrl);
+    }
+    setCapturedBlob(blob);
+    setCapturedUrl(URL.createObjectURL(blob));
+  };
+
+  const handleSaveCapturedPhoto = async () => {
+    if (!capturedBlob) return;
+    setSavingPhoto(true);
+    setCameraError(null);
+    setPhotoUploadError(null);
+    try {
+      await onUploadPhoto(capturedBlob, photoLabel.trim() || 'admin-photo');
+      setStatusFilter('all');
+      handleCloseCamera();
+    } catch (err) {
+      setCameraError(err instanceof Error ? err.message : 'Unable to save picture to database.');
+    } finally {
+      setSavingPhoto(false);
+    }
+  };
+
+  const handleFileUploadPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setSavingPhoto(true);
+    setPhotoUploadError(null);
+    try {
+      const label = file.name.replace(/\.[^.]+$/, '');
+      await onUploadPhoto(file, label);
+      setStatusFilter('all');
+    } catch (err) {
+      setPhotoUploadError(err instanceof Error ? err.message : 'Unable to save picture to database.');
+    } finally {
+      setSavingPhoto(false);
+    }
+  };
 
   const photos = items.filter((item) => item.kind === 'photo');
 
@@ -83,13 +236,34 @@ export function PicturesPanel({
     <section aria-label="Verification pictures" className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-neutral-900">Captured Pictures</h2>
+          <h2 className="text-base font-semibold text-neutral-900">Pictures</h2>
           <p className="text-xs text-neutral-500">
-            Inspect, download, or remove verification pictures submitted by users.
+            Take a picture directly from your camera, upload photos, or review user verification pictures.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleOpenCamera}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-900 text-white text-xs font-medium hover:bg-neutral-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Camera className="w-3.5 h-3.5" />
+            Take Picture
+          </button>
+
+          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 bg-white text-neutral-800 text-xs font-medium hover:bg-neutral-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer">
+            <Upload className="w-3.5 h-3.5" />
+            <span>{savingPhoto ? 'Saving...' : 'Upload Photo'}</span>
+            <input
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              onChange={handleFileUploadPhoto}
+              disabled={savingPhoto}
+              className="sr-only"
+            />
+          </label>
+
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -98,7 +272,7 @@ export function PicturesPanel({
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search user or filename..."
               aria-label="Search pictures"
-              className="pl-8 pr-3 py-1.5 w-56 rounded-lg border border-neutral-200 bg-white text-xs text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500"
+              className="pl-8 pr-3 py-1.5 w-52 rounded-lg border border-neutral-200 bg-white text-xs text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500"
             />
           </div>
 
@@ -120,6 +294,122 @@ export function PicturesPanel({
           </div>
         </div>
       </div>
+
+      {photoUploadError && (
+        <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+          {photoUploadError}
+        </p>
+      )}
+
+      {showCameraModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Admin take picture"
+        >
+          <div className="bg-white border border-neutral-200 rounded-xl max-w-lg w-full overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-3 border-b border-neutral-200">
+              <span className="text-sm font-semibold text-neutral-900">Take Picture</span>
+              <button
+                type="button"
+                onClick={handleCloseCamera}
+                aria-label="Close camera capture"
+                className="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-4">
+              {cameraError && (
+                <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                  {cameraError}
+                </p>
+              )}
+
+              <div className="rounded-xl overflow-hidden bg-neutral-950 aspect-video flex items-center justify-center">
+                {capturedUrl ? (
+                  <img
+                    src={capturedUrl}
+                    alt="Captured admin snapshot"
+                    className="w-full h-full object-cover"
+                  />
+                ) : cameraActive ? (
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    muted
+                    playsInline
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="text-xs text-neutral-400 flex items-center gap-2">
+                    {cameraStarting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Starting camera...</span>
+                      </>
+                    ) : (
+                      <span>Camera inactive</span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label htmlFor="admin-photo-label" className="block text-xs font-medium text-neutral-700 mb-1">
+                  Photo Label (optional)
+                </label>
+                <input
+                  id="admin-photo-label"
+                  type="text"
+                  value={photoLabel}
+                  onChange={(e) => setPhotoLabel(e.target.value)}
+                  maxLength={32}
+                  placeholder="e.g. Verification Check"
+                  className="w-full px-3 py-2 rounded-lg border border-neutral-200 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2">
+                {capturedUrl ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void startAdminCamera()}
+                      disabled={savingPhoto}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-neutral-200 text-xs font-medium text-neutral-800 hover:bg-neutral-50 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Retake
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveCapturedPhoto()}
+                      disabled={savingPhoto}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-neutral-900 text-white text-xs font-medium hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
+                    >
+                      {savingPhoto ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                      {savingPhoto ? 'Saving...' : 'Save Picture'}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleCaptureFrame()}
+                    disabled={!cameraActive || cameraStarting}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    Capture Photo
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {filtered.length === 0 ? (
         <div className="bg-white border border-neutral-200 rounded-xl p-12 text-center space-y-2">
@@ -168,7 +458,7 @@ export function PicturesPanel({
                       <h3 className="text-sm font-semibold text-neutral-900 truncate">
                         {displayName}
                       </h3>
-                      {req && (
+                      {req ? (
                         <span
                           className={`text-xs font-medium capitalize shrink-0 ${
                             req.status === 'approved'
@@ -179,6 +469,10 @@ export function PicturesPanel({
                           }`}
                         >
                           {req.status}
+                        </span>
+                      ) : (
+                        <span className="text-xs font-medium text-neutral-500 shrink-0">
+                          Admin Capture
                         </span>
                       )}
                     </div>

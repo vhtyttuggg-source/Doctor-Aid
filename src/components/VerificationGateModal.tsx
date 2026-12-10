@@ -79,8 +79,17 @@ export function VerificationGateModal({
   const [recordSeconds, setRecordSeconds] = useState(0);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [submitError, setSubmitError] = useState<string | null>(initialError);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldown]);
 
   useEffect(() => {
     if (initialError) {
@@ -198,8 +207,8 @@ export function VerificationGateModal({
     let recorder: MediaRecorder;
     try {
       recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+        ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 300000, audioBitsPerSecond: 64000 })
+        : new MediaRecorder(stream, { videoBitsPerSecond: 300000 });
     } catch {
       recorder = new MediaRecorder(stream);
     }
@@ -446,6 +455,11 @@ export function VerificationGateModal({
       return;
     }
 
+    if (resendCooldown > 0) {
+      setSubmitError(`Please wait ${resendCooldown}s before requesting another code.`);
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       const supabase = getSupabaseClient();
@@ -456,10 +470,17 @@ export function VerificationGateModal({
         },
       });
       if (error) {
+        if (error.status === 429 || /rate limit|too many|security purposes/i.test(error.message)) {
+          setResendCooldown(60);
+          throw new Error(
+            'Email rate limit reached (429). Please wait 60 seconds before requesting another code, or sign in with Password.',
+          );
+        }
         throw new Error(error.message);
       }
       setOtpCode('');
       setCodeSentTo(trimmedEmail);
+      setResendCooldown(60);
       if (isResend) {
         setStatusNotice(`A new verification code was sent to ${trimmedEmail}.`);
       }
@@ -776,7 +797,7 @@ export function VerificationGateModal({
 
                   <button
                     type="submit"
-                    disabled={!isSupabaseConfigured || !EMAIL_PATTERN.test(email.trim()) || isSubmitting}
+                    disabled={!isSupabaseConfigured || !EMAIL_PATTERN.test(email.trim()) || isSubmitting || resendCooldown > 0}
                     className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
                   >
                     {isSubmitting ? (
@@ -784,7 +805,9 @@ export function VerificationGateModal({
                     ) : (
                       <Mail className="w-4 h-4" />
                     )}
-                    Send Verification Code
+                    {resendCooldown > 0
+                      ? `Wait ${resendCooldown}s Before Requesting`
+                      : 'Send Verification Code'}
                   </button>
                 </form>
               ) : (
@@ -867,10 +890,12 @@ export function VerificationGateModal({
                     <button
                       type="button"
                       onClick={() => void sendVerificationCode(codeSentTo, true)}
-                      disabled={!isSupabaseConfigured || isSubmitting}
+                      disabled={!isSupabaseConfigured || isSubmitting || resendCooldown > 0}
                       className="w-full py-2 rounded-xl border border-neutral-200 text-xs font-medium text-neutral-700 hover:bg-neutral-50 disabled:opacity-40 transition-colors cursor-pointer"
                     >
-                      Resend Verification Code
+                      {resendCooldown > 0
+                        ? `Resend Verification Code (${resendCooldown}s)`
+                        : 'Resend Verification Code'}
                     </button>
                   </div>
                 </form>

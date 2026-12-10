@@ -1,4 +1,4 @@
-import { BASICS_COMMUNITIES_QUESTIONS, type QuizQuestion } from '../data/basicsCommunitiesQuiz';
+import { BASICS_COMMUNITIES_QUESTIONS, type QuizQuestion } from '../data/basicsCommunitiesQuiz.ts';
 
 export type QuizTimerMode = 'per_quiz' | 'per_question';
 
