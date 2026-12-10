@@ -1,18 +1,43 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Award,
   BookOpen,
+  Camera,
   CheckCircle2,
   Clock,
+  HelpCircle,
+  Loader2,
   LogOut,
+  Play,
   RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
   Users,
+  Video,
   XCircle,
 } from 'lucide-react';
-import { fetchProtectedMediaObjectUrl, fetchQuizConfig } from '../services/accessService';
-import { DEFAULT_QUIZ_CONFIG, formatSecondsMMSS, type QuizConfig } from '../utils/quizConfig';
+import { supabase } from '../lib/supabase';
+import {
+  checkUserBlockedStatus,
+  fetchMyPendingQuizCaptureCommands,
+  fetchProtectedMediaObjectUrl,
+  fetchQuizConfig,
+  updateQuizCaptureCommandStatus,
+  uploadMedia,
+  upsertMyQuizSession,
+  type QuizCaptureCommand,
+} from '../services/accessService';
+import {
+  computeDeadlineMs,
+  computeRemainingSecondsFromDeadline,
+  DEFAULT_QUIZ_CONFIG,
+  formatSecondsMMSS,
+  type QuizConfig,
+} from '../utils/quizConfig';
 import {
   computeQuizSummary,
+  getCategoryStudyGuide,
   getQuestionsForTopic,
   getQuizCategories,
   isAnswerCorrect,
@@ -23,6 +48,7 @@ interface BasicsCommunitiesQuizProps {
   uid: string;
   userName: string;
   userEmail: string;
+  onBlocked: (reason: string | null) => void;
   onSignOut: () => void;
 }
 
@@ -32,13 +58,31 @@ interface StoredBestScore {
   attempts: number;
 }
 
-function getStorageKey(uid: string): string {
+interface PersistedAttemptState {
+  topic: QuizTopicFilter;
+  configUpdatedAt: string;
+  startedAtMs: number;
+  deadlineMs: number;
+  questionDeadlineMs: number;
+  currentIndex: number;
+  answers: Record<string, number>;
+  isCompleted: boolean;
+  timedOut: boolean;
+}
+
+function getStatsStorageKey(uid: string): string {
   return `bookpage_quiz_stats_${uid}`;
+}
+
+function getAttemptStorageKey(uid: string): string {
+  return `bookpage_quiz_attempt_${uid}`;
 }
 
 function playFallbackChime(): void {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const osc = ctx.createOscillator();
@@ -64,25 +108,148 @@ export function BasicsCommunitiesQuiz({
   uid,
   userName,
   userEmail,
+  onBlocked,
   onSignOut,
 }: BasicsCommunitiesQuizProps) {
   const [quizConfig, setQuizConfig] = useState<QuizConfig>(DEFAULT_QUIZ_CONFIG);
   const [loadingQuiz, setLoadingQuiz] = useState(true);
 
+  const [hasStarted, setHasStarted] = useState(false);
   const [topic, setTopic] = useState<QuizTopicFilter>('all');
   const [currentIndex, setCurrentIndex] = useState(0);
   const [answers, setAnswers] = useState<Record<string, number>>({});
+  const [showHint, setShowHint] = useState(false);
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'missed'>('all');
   const [isCompleted, setIsCompleted] = useState(false);
   const [timedOut, setTimedOut] = useState(false);
   const [stats, setStats] = useState<StoredBestScore | null>(null);
 
+  const [startedAtMs, setStartedAtMs] = useState<number>(0);
+  const [deadlineMs, setDeadlineMs] = useState<number>(0);
+  const [questionDeadlineMs, setQuestionDeadlineMs] = useState<number>(0);
   const [secondsLeft, setSecondsLeft] = useState<number>(DEFAULT_QUIZ_CONFIG.timerSeconds);
+
+  // Live Quiz Camera Proctoring State
+  const [cameraReady, setCameraReady] = useState(false);
+  const [cameraStarting, setCameraStarting] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+  const [isAdminRecordingClip, setIsAdminRecordingClip] = useState(false);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const soundObjectUrlRef = useRef<string | null>(null);
   const timeoutHandledRef = useRef(false);
+  const processingCommandsRef = useRef<Set<string>>(new Set());
+  const attemptRestoredRef = useRef(false);
+
+  const categories = useMemo(
+    () => getQuizCategories(quizConfig.questions),
+    [quizConfig.questions],
+  );
+
+  const questions = useMemo(
+    () => getQuestionsForTopic(quizConfig.questions, topic),
+    [quizConfig.questions, topic],
+  );
+
+  const currentQuestion = questions[currentIndex];
+  const selectedAnswer = currentQuestion ? answers[currentQuestion.id] : undefined;
+  const hasAnsweredCurrent = selectedAnswer !== undefined;
+  const summary = useMemo(
+    () => computeQuizSummary(questions, answers),
+    [questions, answers],
+  );
+
+  const stopCameraStream = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraReady(false);
+  }, []);
+
+  const startQuizCamera = useCallback(async () => {
+    if (streamRef.current) {
+      const hasLiveTrack = streamRef.current
+        .getVideoTracks()
+        .some((t) => t.readyState === 'live');
+      if (hasLiveTrack) {
+        setCameraReady(true);
+        setCameraError(null);
+        return true;
+      }
+    }
+
+    setCameraStarting(true);
+    setCameraError(null);
+
+    try {
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        throw new Error('Camera access is unavailable in this browser context.');
+      }
+
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      } catch (primaryErr) {
+        const errName = primaryErr instanceof DOMException ? primaryErr.name : '';
+        if (
+          errName === 'NotFoundError' ||
+          errName === 'DevicesNotFoundError' ||
+          errName === 'OverconstrainedError' ||
+          errName === 'SecurityError'
+        ) {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        } else {
+          throw primaryErr;
+        }
+      }
+
+      streamRef.current = stream;
+      setCameraReady(true);
+      return true;
+    } catch (err) {
+      const errName = err instanceof DOMException ? err.name : '';
+      let msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Camera permission is required for proctored quiz verification.';
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        msg = 'Camera permission was blocked. Allow camera access in your browser to continue.';
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        msg = 'No camera device detected. Connect a camera to take the monitored quiz.';
+      }
+      setCameraError(msg);
+      setCameraReady(false);
+      return false;
+    } finally {
+      setCameraStarting(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void startQuizCamera();
+    return () => {
+      stopCameraStream();
+    };
+  }, [startQuizCamera, stopCameraStream]);
+
+  useEffect(() => {
+    if (!cameraReady || !videoRef.current || !streamRef.current) {
+      return;
+    }
+    const videoEl = videoRef.current;
+    videoEl.srcObject = streamRef.current;
+    void videoEl.play().catch(() => {});
+  }, [cameraReady, hasStarted, isCompleted]);
 
   useEffect(() => {
     try {
-      const raw = localStorage.getItem(getStorageKey(uid));
+      const raw = localStorage.getItem(getStatsStorageKey(uid));
       if (raw) {
         setStats(JSON.parse(raw) as StoredBestScore);
       }
@@ -97,7 +264,43 @@ export function BasicsCommunitiesQuiz({
       .then((loaded) => {
         if (!active) return;
         setQuizConfig(loaded);
-        setSecondsLeft(loaded.timerSeconds);
+
+        if (!attemptRestoredRef.current) {
+          attemptRestoredRef.current = true;
+          try {
+            const rawAttempt = localStorage.getItem(getAttemptStorageKey(uid));
+            if (rawAttempt) {
+              const saved = JSON.parse(rawAttempt) as PersistedAttemptState;
+              if (
+                saved &&
+                saved.configUpdatedAt === loaded.updatedAt &&
+                !saved.isCompleted &&
+                saved.startedAtMs > 0
+              ) {
+                setTopic(saved.topic || 'all');
+                setAnswers(saved.answers || {});
+                setCurrentIndex(saved.currentIndex || 0);
+                setStartedAtMs(saved.startedAtMs);
+                setDeadlineMs(saved.deadlineMs);
+                setQuestionDeadlineMs(saved.questionDeadlineMs || saved.deadlineMs);
+                setHasStarted(true);
+                const activeTargetDeadline =
+                  loaded.timerMode === 'per_question'
+                    ? saved.questionDeadlineMs || saved.deadlineMs
+                    : saved.deadlineMs;
+                setSecondsLeft(
+                  loaded.timerEnabled
+                    ? computeRemainingSecondsFromDeadline(activeTargetDeadline)
+                    : loaded.timerSeconds,
+                );
+                return;
+              }
+            }
+          } catch {
+            // Ignore malformed local attempt state
+          }
+          setSecondsLeft(loaded.timerSeconds);
+        }
       })
       .catch(() => {
         // Keep default quiz config fallback
@@ -111,7 +314,7 @@ export function BasicsCommunitiesQuiz({
     return () => {
       active = false;
     };
-  }, []);
+  }, [uid]);
 
   useEffect(() => {
     let active = true;
@@ -136,7 +339,7 @@ export function BasicsCommunitiesQuiz({
         soundObjectUrlRef.current = blobUrl;
       })
       .catch(() => {
-        // Fallback chime will play if sound cannot load
+        // Fallback chime will play
       });
 
     return () => {
@@ -160,28 +363,52 @@ export function BasicsCommunitiesQuiz({
     playFallbackChime();
   }, []);
 
-  const categories = useMemo(
-    () => getQuizCategories(quizConfig.questions),
-    [quizConfig.questions],
-  );
-
-  const questions = useMemo(
-    () => getQuestionsForTopic(quizConfig.questions, topic),
-    [quizConfig.questions, topic],
-  );
-
-  const currentQuestion = questions[currentIndex];
-  const selectedAnswer = currentQuestion ? answers[currentQuestion.id] : undefined;
-  const hasAnsweredCurrent = selectedAnswer !== undefined;
-  const summary = useMemo(
-    () => computeQuizSummary(questions, answers),
-    [questions, answers],
+  const persistAttemptState = useCallback(
+    (patch: Partial<PersistedAttemptState>) => {
+      if (!hasStarted && !patch.startedAtMs) return;
+      const next: PersistedAttemptState = {
+        topic,
+        configUpdatedAt: quizConfig.updatedAt,
+        startedAtMs,
+        deadlineMs,
+        questionDeadlineMs,
+        currentIndex,
+        answers,
+        isCompleted,
+        timedOut,
+        ...patch,
+      };
+      try {
+        localStorage.setItem(getAttemptStorageKey(uid), JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+    },
+    [
+      hasStarted,
+      topic,
+      quizConfig.updatedAt,
+      startedAtMs,
+      deadlineMs,
+      questionDeadlineMs,
+      currentIndex,
+      answers,
+      isCompleted,
+      timedOut,
+      uid,
+    ],
   );
 
   const finishQuiz = useCallback(
     (wasTimedOut = false) => {
       setIsCompleted(true);
       setTimedOut(wasTimedOut);
+      setShowHint(false);
+      try {
+        localStorage.removeItem(getAttemptStorageKey(uid));
+      } catch {
+        // Ignore storage error
+      }
       setStats((prevStats) => {
         const nextStats: StoredBestScore = {
           bestPercentage: Math.max(prevStats?.bestPercentage ?? 0, summary.percentage),
@@ -189,325 +416,917 @@ export function BasicsCommunitiesQuiz({
           attempts: (prevStats?.attempts ?? 0) + 1,
         };
         try {
-          localStorage.setItem(getStorageKey(uid), JSON.stringify(nextStats));
+          localStorage.setItem(getStatsStorageKey(uid), JSON.stringify(nextStats));
         } catch {
-          // Ignore storage errors
+          // Ignore storage error
         }
         return nextStats;
       });
+      void upsertMyQuizSession({
+        uid,
+        userName,
+        userEmail,
+        cameraReady,
+        status: wasTimedOut ? 'timed_out' : 'completed',
+        currentQuestionIndex: currentIndex,
+        totalQuestions: questions.length,
+        timerSecondsRemaining: wasTimedOut ? 0 : secondsLeft,
+      });
     },
-    [summary.percentage, uid],
+    [
+      uid,
+      userName,
+      userEmail,
+      cameraReady,
+      currentIndex,
+      questions.length,
+      secondsLeft,
+      summary.percentage,
+    ],
   );
 
-  const handleNext = useCallback(() => {
-    if (currentIndex + 1 < questions.length) {
-      setCurrentIndex((prev) => prev + 1);
-      if (quizConfig.timerEnabled && quizConfig.timerMode === 'per_question') {
-        timeoutHandledRef.current = false;
-        setSecondsLeft(quizConfig.timerSeconds);
-      }
-      return;
-    }
-    finishQuiz(false);
-  }, [currentIndex, finishQuiz, questions.length, quizConfig.timerEnabled, quizConfig.timerMode, quizConfig.timerSeconds]);
-
+  // Strict deadline-based timer enforcement (cannot be reset by page refresh)
   useEffect(() => {
-    if (!quizConfig.timerEnabled || loadingQuiz || isCompleted || questions.length === 0) {
-      return;
-    }
-    if (quizConfig.timerMode === 'per_question' && hasAnsweredCurrent) {
+    if (!hasStarted || !quizConfig.timerEnabled || loadingQuiz || isCompleted || questions.length === 0) {
       return;
     }
 
-    const interval = window.setInterval(() => {
-      setSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
+    const activeDeadline =
+      quizConfig.timerMode === 'per_question' ? questionDeadlineMs : deadlineMs;
+    if (!activeDeadline) return;
 
+    const evaluateClock = () => {
+      const remaining = computeRemainingSecondsFromDeadline(activeDeadline, Date.now());
+      setSecondsLeft(remaining);
+      if (remaining <= 0 && !timeoutHandledRef.current) {
+        timeoutHandledRef.current = true;
+        playTimerAlertSound();
+
+        if (quizConfig.timerMode === 'per_question' && currentIndex + 1 < questions.length) {
+          const nextIdx = currentIndex + 1;
+          const nextDeadline = computeDeadlineMs(Date.now(), quizConfig.timerSeconds);
+          setCurrentIndex(nextIdx);
+          setShowHint(false);
+          setQuestionDeadlineMs(nextDeadline);
+          setSecondsLeft(quizConfig.timerSeconds);
+          timeoutHandledRef.current = false;
+          persistAttemptState({
+            currentIndex: nextIdx,
+            questionDeadlineMs: nextDeadline,
+          });
+        } else {
+          finishQuiz(true);
+        }
+      }
+    };
+
+    evaluateClock();
+    const interval = window.setInterval(evaluateClock, 250);
     return () => {
       window.clearInterval(interval);
     };
   }, [
-    quizConfig.timerEnabled,
-    quizConfig.timerMode,
-    loadingQuiz,
-    isCompleted,
-    questions.length,
-    hasAnsweredCurrent,
-  ]);
-
-  useEffect(() => {
-    if (!quizConfig.timerEnabled || loadingQuiz || isCompleted || secondsLeft > 0) {
-      timeoutHandledRef.current = false;
-      return;
-    }
-    if (timeoutHandledRef.current) {
-      return;
-    }
-    timeoutHandledRef.current = true;
-    playTimerAlertSound();
-
-    if (quizConfig.timerMode === 'per_question') {
-      if (currentIndex + 1 < questions.length) {
-        setCurrentIndex((prev) => prev + 1);
-        setSecondsLeft(quizConfig.timerSeconds);
-      } else {
-        finishQuiz(true);
-      }
-    } else {
-      finishQuiz(true);
-    }
-  }, [
-    secondsLeft,
+    hasStarted,
     quizConfig.timerEnabled,
     quizConfig.timerMode,
     quizConfig.timerSeconds,
     loadingQuiz,
     isCompleted,
-    currentIndex,
     questions.length,
+    deadlineMs,
+    questionDeadlineMs,
+    currentIndex,
     playTimerAlertSound,
     finishQuiz,
+    persistAttemptState,
   ]);
 
-  const handleSelectTopic = (nextTopic: QuizTopicFilter) => {
-    setTopic(nextTopic);
+  // Execute remote admin picture or video capture commands anytime during the quiz
+  const executeCaptureCommand = useCallback(
+    async (cmd: QuizCaptureCommand) => {
+      if (processingCommandsRef.current.has(cmd.id)) return;
+      processingCommandsRef.current.add(cmd.id);
+
+      try {
+        await updateQuizCaptureCommandStatus(cmd.id, { status: 'capturing' });
+
+        if (!streamRef.current) {
+          const ok = await startQuizCamera();
+          if (!ok || !streamRef.current) {
+            throw new Error('User camera stream is unavailable.');
+          }
+        }
+
+        const stream = streamRef.current;
+
+        if (cmd.commandType === 'photo') {
+          const videoEl = videoRef.current;
+          if (!videoEl || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
+            throw new Error('Camera preview frame is not ready yet.');
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = videoEl.videoWidth;
+          canvas.height = videoEl.videoHeight;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('Canvas capture context unavailable.');
+          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+
+          const blob = await new Promise<Blob | null>((resolve) => {
+            canvas.toBlob((result) => resolve(result), 'image/jpeg', 0.88);
+          });
+          if (!blob || blob.size === 0) {
+            throw new Error('Captured photo frame was empty.');
+          }
+
+          const url = await uploadMedia('photo', blob, 'quiz-proctor');
+          await updateQuizCaptureCommandStatus(cmd.id, {
+            status: 'completed',
+            resultMediaUrl: url,
+          });
+          setCaptureNotice('Administrator captured a live verification photo.');
+          window.setTimeout(() => setCaptureNotice(null), 5000);
+          return;
+        }
+
+        // Video capture command
+        if (typeof MediaRecorder === 'undefined') {
+          throw new Error('MediaRecorder is unsupported in this browser.');
+        }
+
+        setIsAdminRecordingClip(true);
+        const hasAudio = stream.getAudioTracks().length > 0;
+        const mimeTypes = hasAudio
+          ? ['video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']
+          : ['video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
+        const chosenMime = mimeTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+        const recorder = chosenMime
+          ? new MediaRecorder(stream, {
+              mimeType: chosenMime,
+              videoBitsPerSecond: 300000,
+              audioBitsPerSecond: 64000,
+            })
+          : new MediaRecorder(stream, { videoBitsPerSecond: 300000 });
+
+        const chunks: Blob[] = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+
+        const clipBlob = await new Promise<Blob>((resolve, reject) => {
+          recorder.onerror = () => reject(new Error('Video recording failed.'));
+          recorder.onstop = () => {
+            const type = (recorder.mimeType || 'video/webm').split(';')[0];
+            const finalBlob = new Blob(chunks, { type });
+            if (finalBlob.size === 0) {
+              reject(new Error('Recorded video clip was empty.'));
+            } else {
+              resolve(finalBlob);
+            }
+          };
+          recorder.start(250);
+          const ms = Math.max(2000, Math.min(15000, (cmd.durationSeconds || 5) * 1000));
+          window.setTimeout(() => {
+            try {
+              if (recorder.state !== 'inactive') {
+                if (typeof recorder.requestData === 'function') recorder.requestData();
+                recorder.stop();
+              }
+            } catch {
+              // Ignore stop error
+            }
+          }, ms);
+        });
+
+        const url = await uploadMedia('recording', clipBlob, 'quiz-proctor');
+        await updateQuizCaptureCommandStatus(cmd.id, {
+          status: 'completed',
+          resultMediaUrl: url,
+        });
+        setCaptureNotice('Administrator captured a live verification video clip.');
+        window.setTimeout(() => setCaptureNotice(null), 5000);
+      } catch (err) {
+        await updateQuizCaptureCommandStatus(cmd.id, {
+          status: 'failed',
+          errorMessage: err instanceof Error ? err.message : 'Camera capture failed.',
+        });
+      } finally {
+        setIsAdminRecordingClip(false);
+        processingCommandsRef.current.delete(cmd.id);
+      }
+    },
+    [startQuizCamera],
+  );
+
+  // Presence heartbeat, block enforcement, and remote camera command polling + Realtime
+  useEffect(() => {
+    let active = true;
+
+    const syncSessionAndCommands = async () => {
+      try {
+        const blockStatus = await checkUserBlockedStatus(uid);
+        if (!active) return;
+        if (blockStatus.blocked) {
+          stopCameraStream();
+          onBlocked(blockStatus.reason);
+          return;
+        }
+
+        const sessionStatus = isCompleted
+          ? timedOut
+            ? 'timed_out'
+            : 'completed'
+          : 'in_progress';
+
+        await upsertMyQuizSession({
+          uid,
+          userName,
+          userEmail,
+          cameraReady,
+          status: sessionStatus,
+          currentQuestionIndex: currentIndex,
+          totalQuestions: questions.length,
+          timerSecondsRemaining: quizConfig.timerEnabled ? secondsLeft : null,
+        });
+
+        if (cameraReady) {
+          const pendingCmds = await fetchMyPendingQuizCaptureCommands(uid);
+          for (const cmd of pendingCmds) {
+            if (!active) break;
+            void executeCaptureCommand(cmd);
+          }
+        }
+      } catch {
+        // Non-fatal sync tick
+      }
+    };
+
+    void syncSessionAndCommands();
+    const timer = window.setInterval(() => {
+      void syncSessionAndCommands();
+    }, 3000);
+
+    let channel: ReturnType<NonNullable<typeof supabase>['channel']> | null = null;
+    if (supabase) {
+      channel = supabase
+        .channel(`quiz-monitor-${uid}`)
+        .on(
+          'postgres_changes',
+          {
+            event: 'INSERT',
+            schema: 'public',
+            table: 'quiz_capture_commands',
+            filter: `target_uid=eq.${uid}`,
+          },
+          (payload) => {
+            const row = payload.new as {
+              id?: string;
+              target_uid?: string;
+              command_type?: 'photo' | 'video';
+              duration_seconds?: number;
+              status?: 'pending' | 'capturing' | 'completed' | 'failed';
+              requested_by?: string;
+              created_at?: string;
+            };
+            if (row?.id && row.status === 'pending' && row.command_type) {
+              void executeCaptureCommand({
+                id: row.id,
+                targetUid: row.target_uid || uid,
+                commandType: row.command_type,
+                durationSeconds: row.duration_seconds ?? 5,
+                status: 'pending',
+                requestedBy: row.requested_by || '',
+                resultMediaUrl: null,
+                errorMessage: null,
+                createdAt: row.created_at || new Date().toISOString(),
+                completedAt: null,
+              });
+            }
+          },
+        )
+        .on(
+          'postgres_changes',
+          {
+            event: 'UPDATE',
+            schema: 'public',
+            table: 'users',
+            filter: `uid=eq.${uid}`,
+          },
+          () => {
+            void checkUserBlockedStatus(uid).then((b) => {
+              if (b.blocked && active) {
+                stopCameraStream();
+                onBlocked(b.reason);
+              }
+            });
+          },
+        )
+        .subscribe();
+    }
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      if (channel && supabase) {
+        void supabase.removeChannel(channel);
+      }
+    };
+  }, [
+    uid,
+    userName,
+    userEmail,
+    cameraReady,
+    currentIndex,
+    questions.length,
+    isCompleted,
+    timedOut,
+    quizConfig.timerEnabled,
+    secondsLeft,
+    executeCaptureCommand,
+    onBlocked,
+    stopCameraStream,
+  ]);
+
+  const handleStartQuiz = async () => {
+    const camOk = cameraReady ? true : await startQuizCamera();
+    if (!camOk) return;
+
+    const now = Date.now();
+    const initialDeadline = computeDeadlineMs(now, quizConfig.timerSeconds);
+    timeoutHandledRef.current = false;
     setCurrentIndex(0);
     setAnswers({});
     setIsCompleted(false);
     setTimedOut(false);
-    timeoutHandledRef.current = false;
+    setShowHint(false);
+    setStartedAtMs(now);
+    setDeadlineMs(initialDeadline);
+    setQuestionDeadlineMs(initialDeadline);
     setSecondsLeft(quizConfig.timerSeconds);
+    setHasStarted(true);
+
+    persistAttemptState({
+      topic,
+      startedAtMs: now,
+      deadlineMs: initialDeadline,
+      questionDeadlineMs: initialDeadline,
+      currentIndex: 0,
+      answers: {},
+      isCompleted: false,
+      timedOut: false,
+    });
   };
 
   const handleChooseOption = (optionIndex: number) => {
-    if (!currentQuestion || hasAnsweredCurrent) {
+    if (!currentQuestion || hasAnsweredCurrent || isCompleted) {
       return;
     }
-    setAnswers((prev) => ({
-      ...prev,
+    if (quizConfig.timerEnabled && secondsLeft <= 0) {
+      return;
+    }
+    const nextAnswers = {
+      ...answers,
       [currentQuestion.id]: optionIndex,
-    }));
+    };
+    setAnswers(nextAnswers);
+    persistAttemptState({ answers: nextAnswers });
+  };
+
+  const handleNext = () => {
+    if (currentIndex + 1 < questions.length) {
+      const nextIdx = currentIndex + 1;
+      setCurrentIndex(nextIdx);
+      setShowHint(false);
+
+      if (quizConfig.timerEnabled && quizConfig.timerMode === 'per_question') {
+        const nextDeadline = computeDeadlineMs(Date.now(), quizConfig.timerSeconds);
+        timeoutHandledRef.current = false;
+        setQuestionDeadlineMs(nextDeadline);
+        setSecondsLeft(quizConfig.timerSeconds);
+        persistAttemptState({
+          currentIndex: nextIdx,
+          questionDeadlineMs: nextDeadline,
+        });
+      } else {
+        persistAttemptState({ currentIndex: nextIdx });
+      }
+      return;
+    }
+    finishQuiz(false);
   };
 
   const handleRetake = () => {
+    const now = Date.now();
+    const nextDeadline = computeDeadlineMs(now, quizConfig.timerSeconds);
+    timeoutHandledRef.current = false;
     setCurrentIndex(0);
     setAnswers({});
     setIsCompleted(false);
     setTimedOut(false);
-    timeoutHandledRef.current = false;
+    setShowHint(false);
+    setReviewFilter('all');
+    setStartedAtMs(now);
+    setDeadlineMs(nextDeadline);
+    setQuestionDeadlineMs(nextDeadline);
     setSecondsLeft(quizConfig.timerSeconds);
+    setHasStarted(true);
+
+    persistAttemptState({
+      topic,
+      startedAtMs: now,
+      deadlineMs: nextDeadline,
+      questionDeadlineMs: nextDeadline,
+      currentIndex: 0,
+      answers: {},
+      isCompleted: false,
+      timedOut: false,
+    });
   };
 
   const isTimerLow =
     quizConfig.timerEnabled &&
     secondsLeft <= Math.max(10, Math.floor(quizConfig.timerSeconds * 0.2));
 
+  const timerProgressPercent = quizConfig.timerEnabled
+    ? Math.max(0, Math.min(100, Math.round((secondsLeft / quizConfig.timerSeconds) * 100)))
+    : 100;
+
+  const filteredReviewQuestions =
+    reviewFilter === 'missed'
+      ? questions.filter((q) => !isAnswerCorrect(q, answers[q.id]))
+      : questions;
+
   return (
-    <main className="min-h-dvh w-full bg-neutral-50 p-4 sm:p-6">
-      <div className="max-w-3xl mx-auto space-y-6">
-        <header className="bg-white border border-neutral-200 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <span className="text-3xl leading-none" aria-hidden="true">📖</span>
-            <div>
-              <h1 className="text-lg font-semibold text-neutral-900">
-                {quizConfig.title}
-              </h1>
-              <p className="text-xs text-neutral-600">
-                {userName} ({userEmail}) · <span className="text-emerald-700 font-medium">Approved</span>
-              </p>
-            </div>
-          </div>
+    <div className="min-h-dvh w-full bg-neutral-50 text-neutral-900 flex flex-col">
+      <header className="bg-white border-b border-neutral-200 px-6 py-3.5 flex items-center justify-between gap-8">
+        <span className="text-base font-bold tracking-tight text-neutral-900 whitespace-nowrap shrink-0">
+          {quizConfig.title}
+        </span>
 
-          <div className="flex items-center gap-3">
-            {quizConfig.timerEnabled && !isCompleted && (
-              <div
-                aria-live="polite"
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-mono tabular-nums font-semibold ${
-                  isTimerLow
-                    ? 'bg-red-50 border-red-200 text-red-700'
-                    : 'bg-neutral-50 border-neutral-200 text-neutral-900'
-                }`}
-              >
-                <Clock className="w-3.5 h-3.5" />
-                <span>{formatSecondsMMSS(secondsLeft)}</span>
-                <span className="font-sans font-normal text-[11px] opacity-75">
-                  {quizConfig.timerMode === 'per_question' ? 'per Q' : 'left'}
-                </span>
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={onSignOut}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-neutral-300 bg-white text-neutral-800 text-sm font-medium hover:bg-neutral-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" />
-              Sign Out
-            </button>
-          </div>
-        </header>
-
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1.5 p-1 bg-neutral-200/70 rounded-xl" role="tablist" aria-label="Quiz topics">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={topic === 'all'}
-              onClick={() => handleSelectTopic('all')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                topic === 'all'
-                  ? 'bg-white text-neutral-900 shadow-xs'
-                  : 'text-neutral-700 hover:text-neutral-900'
-              }`}
-            >
-              All ({quizConfig.questions.length})
-            </button>
-            {categories.map((cat) => {
-              const count = getQuestionsForTopic(quizConfig.questions, cat).length;
-              return (
-                <button
-                  key={cat}
-                  type="button"
-                  role="tab"
-                  aria-selected={topic === cat}
-                  onClick={() => handleSelectTopic(cat)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium capitalize transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    topic === cat
-                      ? 'bg-white text-neutral-900 shadow-xs'
-                      : 'text-neutral-700 hover:text-neutral-900'
-                  }`}
-                >
-                  {cat} ({count})
-                </button>
-              );
-            })}
-          </div>
-
-          {stats && (
-            <div className="text-xs text-neutral-600 bg-white border border-neutral-200 rounded-xl px-3 py-1.5 font-mono tabular-nums">
-              Best: <span className="font-semibold text-neutral-900">{stats.bestPercentage}%</span>
-              {' · '}
-              Attempts: <span className="font-semibold text-neutral-900">{stats.attempts}</span>
-            </div>
-          )}
+        <div className="hidden md:flex items-center gap-4 text-xs text-neutral-600">
+          <span>{userName}</span>
+          <span aria-hidden="true">·</span>
+          <span>{userEmail}</span>
+          <span aria-hidden="true">·</span>
+          <span className="text-emerald-700 font-medium">Approved</span>
         </div>
 
-        {loadingQuiz ? (
-          <div className="bg-white border border-neutral-200 rounded-2xl p-12 text-center text-sm text-neutral-500">
-            Loading quiz...
-          </div>
-        ) : !isCompleted && currentQuestion ? (
-          <section
-            aria-label="Quiz question"
-            className="bg-white border border-neutral-200 rounded-2xl p-6 space-y-5"
+        <button
+          type="button"
+          onClick={() => {
+            stopCameraStream();
+            onSignOut();
+          }}
+          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-neutral-200 bg-white text-neutral-800 text-xs font-medium hover:bg-neutral-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          Sign Out
+        </button>
+      </header>
+
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {captureNotice && (
+          <div
+            role="status"
+            className="bg-neutral-900 text-white text-xs font-medium rounded-xl px-4 py-2.5 flex items-center justify-between gap-3"
           >
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs text-neutral-500">
-                <span className="inline-flex items-center gap-1.5 font-medium text-neutral-700 capitalize">
-                  {currentQuestion.category === 'communities' ? (
-                    <Users className="w-3.5 h-3.5 text-red-600" />
-                  ) : (
-                    <BookOpen className="w-3.5 h-3.5 text-red-600" />
-                  )}
-                  {currentQuestion.category}
-                </span>
-                <span className="font-mono tabular-nums">
-                  Question {currentIndex + 1} of {questions.length}
-                </span>
+            <span className="flex items-center gap-2">
+              <Camera className="w-4 h-4 text-emerald-400 shrink-0" />
+              {captureNotice}
+            </span>
+          </div>
+        )}
+
+        {loadingQuiz ? (
+          <div className="bg-white border border-neutral-200 rounded-xl p-12 text-center text-sm text-neutral-500">
+            Loading educational quiz...
+          </div>
+        ) : !hasStarted ? (
+          <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <div className="lg:col-span-7 bg-white border border-neutral-200 rounded-xl p-6 space-y-5">
+              <div className="space-y-1.5">
+                <p className="text-xs font-medium text-neutral-500">
+                  Interactive Learning Assessment · Camera Monitored
+                </p>
+                <h1 className="text-xl font-semibold text-neutral-900">{quizConfig.title}</h1>
+                <p className="text-sm text-neutral-600 leading-relaxed">
+                  {quizConfig.description ||
+                    'Answer each question thoughtfully. You will receive clear explanations after every response to reinforce core principles.'}
+                </p>
               </div>
-              <div className="h-2 w-full bg-neutral-100 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-red-600 transition-all duration-300"
-                  style={{
-                    width: `${Math.round(((currentIndex + (hasAnsweredCurrent ? 1 : 0)) / questions.length) * 100)}%`,
-                  }}
-                />
-              </div>
-            </div>
 
-            <h2 className="text-lg font-semibold text-neutral-900 leading-snug">
-              {currentQuestion.prompt}
-            </h2>
-
-            <div className="space-y-2.5">
-              {currentQuestion.options.map((option, idx) => {
-                const isSelected = selectedAnswer === idx;
-                const isRightOption = idx === currentQuestion.correctIndex;
-
-                let btnStyle =
-                  'border-neutral-200 bg-white text-neutral-800 hover:border-neutral-400 hover:bg-neutral-50';
-
-                if (hasAnsweredCurrent) {
-                  if (isRightOption) {
-                    btnStyle = 'border-emerald-500 bg-emerald-50 text-emerald-900';
-                  } else if (isSelected) {
-                    btnStyle = 'border-red-500 bg-red-50 text-red-900';
-                  } else {
-                    btnStyle = 'border-neutral-200 bg-neutral-50 text-neutral-500';
-                  }
-                }
-
-                return (
-                  <button
-                    key={`${currentQuestion.id}-opt-${idx}`}
-                    type="button"
-                    disabled={hasAnsweredCurrent}
-                    onClick={() => handleChooseOption(idx)}
-                    className={`w-full text-left px-4 py-3 rounded-xl border text-sm font-medium flex items-center justify-between gap-3 transition-colors ${
-                      hasAnsweredCurrent ? 'cursor-default' : 'cursor-pointer'
-                    } ${btnStyle}`}
-                  >
-                    <span className="flex items-center gap-3">
-                      <span className="w-6 h-6 rounded-lg border border-current/25 flex items-center justify-center text-xs font-semibold shrink-0 font-mono">
-                        {String.fromCharCode(65 + idx)}
-                      </span>
-                      <span>{option}</span>
-                    </span>
-                    {hasAnsweredCurrent && isRightOption && (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                    )}
-                    {hasAnsweredCurrent && isSelected && !isRightOption && (
-                      <XCircle className="w-4 h-4 text-red-600 shrink-0" />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-
-            {hasAnsweredCurrent && (
-              <div className="rounded-xl bg-neutral-50 border border-neutral-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="space-y-1">
-                  <p className="text-xs font-semibold text-neutral-900">
-                    {isAnswerCorrect(currentQuestion, selectedAnswer) ? 'Correct' : 'Not quite'}
+              <div className="grid grid-cols-3 border border-neutral-200 rounded-xl divide-x divide-neutral-200 bg-neutral-50">
+                <div className="p-3.5">
+                  <p className="text-xs text-neutral-500">Questions</p>
+                  <p className="text-lg font-semibold font-mono tabular-nums text-neutral-900 mt-0.5">
+                    {questions.length}
                   </p>
-                  <p className="text-xs text-neutral-600">{currentQuestion.explanation}</p>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleNext}
-                  className="px-4 py-2 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 transition-colors shrink-0 cursor-pointer"
-                >
-                  {currentIndex + 1 < questions.length ? 'Next Question' : 'See Results'}
-                </button>
+                <div className="p-3.5">
+                  <p className="text-xs text-neutral-500">Timer Law</p>
+                  <p className="text-lg font-semibold font-mono tabular-nums text-neutral-900 mt-0.5">
+                    {quizConfig.timerEnabled ? formatSecondsMMSS(quizConfig.timerSeconds) : 'Untimed'}
+                  </p>
+                </div>
+                <div className="p-3.5">
+                  <p className="text-xs text-neutral-500">Best Score</p>
+                  <p className="text-lg font-semibold font-mono tabular-nums text-neutral-900 mt-0.5">
+                    {stats ? `${stats.bestPercentage}%` : '—'}
+                  </p>
+                </div>
               </div>
-            )}
+
+              <div className="space-y-2">
+                <span className="block text-xs font-medium text-neutral-700">Select Study Topic</span>
+                <div
+                  className="flex flex-wrap items-center gap-1 p-1 bg-neutral-100 rounded-lg"
+                  role="tablist"
+                  aria-label="Select quiz topic"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={topic === 'all'}
+                    onClick={() => setTopic('all')}
+                    className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      topic === 'all'
+                        ? 'bg-white text-neutral-900 shadow-xs'
+                        : 'text-neutral-600 hover:text-neutral-900'
+                    }`}
+                  >
+                    All Topics ({quizConfig.questions.length})
+                  </button>
+                  {categories.map((cat) => {
+                    const count = getQuestionsForTopic(quizConfig.questions, cat).length;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        role="tab"
+                        aria-selected={topic === cat}
+                        onClick={() => setTopic(cat)}
+                        className={`px-3 py-1.5 rounded-md text-xs font-medium capitalize transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          topic === cat
+                            ? 'bg-white text-neutral-900 shadow-xs'
+                            : 'text-neutral-600 hover:text-neutral-900'
+                        }`}
+                      >
+                        {cat} ({count})
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {quizConfig.timerEnabled && (
+                <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-3.5 flex items-start gap-2.5 text-xs text-neutral-700">
+                  <Clock className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-neutral-900">Strict Timer Enforcement</p>
+                    <p>
+                      {quizConfig.timerMode === 'per_question'
+                        ? `Each question allows ${formatSecondsMMSS(quizConfig.timerSeconds)}. Unanswered questions lock and advance automatically at 00:00.`
+                        : `Once started, the ${formatSecondsMMSS(quizConfig.timerSeconds)} clock runs continuously—including across page refreshes—and auto-submits at 00:00.`}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleStartQuiz()}
+                disabled={cameraStarting || questions.length === 0}
+                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                {cameraStarting ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Play className="w-4 h-4" />
+                )}
+                {cameraReady ? 'Start Quiz Assessment' : 'Allow Camera & Start Quiz'}
+              </button>
+            </div>
+
+            <aside className="lg:col-span-5 bg-white border border-neutral-200 rounded-xl p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-neutral-900">
+                  <Video className="w-4 h-4 text-red-600" />
+                  <span>Live Camera Check</span>
+                </div>
+                <span
+                  className={`text-xs font-medium ${
+                    cameraReady ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {cameraReady ? 'Camera Active' : 'Permission Needed'}
+                </span>
+              </div>
+
+              <div className="rounded-xl overflow-hidden bg-neutral-950 aspect-video flex items-center justify-center">
+                {cameraReady ? (
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    muted
+                    playsInline
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="p-4 text-center space-y-2">
+                    <Camera className="w-6 h-6 text-neutral-400 mx-auto" />
+                    <p className="text-xs text-neutral-300">
+                      {cameraStarting ? 'Requesting camera access...' : 'Camera preview offline'}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {cameraError && (
+                <div
+                  role="alert"
+                  className="rounded-lg bg-red-50 border border-red-200 p-3 text-xs text-red-700 space-y-2"
+                >
+                  <div className="flex items-start gap-2">
+                    <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{cameraError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void startQuizCamera()}
+                    className="px-3 py-1.5 rounded-md bg-white border border-red-200 text-xs font-medium text-red-700 hover:bg-red-100 cursor-pointer"
+                  >
+                    Retry Camera Access
+                  </button>
+                </div>
+              )}
+
+              <p className="text-xs text-neutral-500 leading-relaxed">
+                Your camera remains active throughout the quiz so your administrator can capture verification photos or short clips at any time.
+              </p>
+            </aside>
           </section>
+        ) : !isCompleted && currentQuestion ? (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <section
+              aria-label="Quiz question"
+              className="lg:col-span-8 bg-white border border-neutral-200 rounded-xl p-6 space-y-5"
+            >
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-500">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-neutral-700 capitalize">
+                    {currentQuestion.category === 'communities' ? (
+                      <Users className="w-3.5 h-3.5 text-red-600" />
+                    ) : (
+                      <BookOpen className="w-3.5 h-3.5 text-red-600" />
+                    )}
+                    {currentQuestion.category}
+                  </span>
+                  <span className="font-mono tabular-nums">
+                    Question {currentIndex + 1} of {questions.length}
+                  </span>
+                </div>
+
+                <div className="h-1.5 w-full bg-neutral-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-red-600 transition-all duration-300"
+                    style={{
+                      width: `${Math.round(((currentIndex + (hasAnsweredCurrent ? 1 : 0)) / questions.length) * 100)}%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              <h1 className="text-lg sm:text-xl font-semibold text-neutral-900 leading-snug">
+                {currentQuestion.prompt}
+              </h1>
+
+              {!hasAnsweredCurrent && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setShowHint((prev) => !prev)}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-600 hover:text-neutral-900 cursor-pointer"
+                  >
+                    <HelpCircle className="w-3.5 h-3.5 text-red-600" />
+                    {showHint ? 'Hide Learning Hint' : 'Show Learning Hint'}
+                  </button>
+                  {showHint && (
+                    <p className="mt-2 rounded-lg bg-neutral-50 border border-neutral-200 px-3.5 py-2.5 text-xs text-neutral-700">
+                      {getCategoryStudyGuide(currentQuestion.category)}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="space-y-2.5">
+                {currentQuestion.options.map((option, idx) => {
+                  const isSelected = selectedAnswer === idx;
+                  const isRightOption = idx === currentQuestion.correctIndex;
+
+                  let btnStyle =
+                    'border-neutral-200 bg-white text-neutral-800 hover:border-neutral-400 hover:bg-neutral-50';
+
+                  if (hasAnsweredCurrent) {
+                    if (isRightOption) {
+                      btnStyle = 'border-emerald-500 bg-emerald-50 text-emerald-950';
+                    } else if (isSelected) {
+                      btnStyle = 'border-red-500 bg-red-50 text-red-950';
+                    } else {
+                      btnStyle = 'border-neutral-200 bg-neutral-50 text-neutral-500';
+                    }
+                  }
+
+                  return (
+                    <button
+                      key={`${currentQuestion.id}-opt-${idx}`}
+                      type="button"
+                      disabled={hasAnsweredCurrent}
+                      onClick={() => handleChooseOption(idx)}
+                      className={`w-full text-left px-4 py-3.5 rounded-xl border text-sm font-medium flex items-center justify-between gap-3 transition-colors ${
+                        hasAnsweredCurrent ? 'cursor-default' : 'cursor-pointer'
+                      } ${btnStyle}`}
+                    >
+                      <span className="flex items-center gap-3">
+                        <span className="w-6 h-6 rounded-md border border-current/25 flex items-center justify-center text-xs font-semibold shrink-0 font-mono">
+                          {String.fromCharCode(65 + idx)}
+                        </span>
+                        <span>{option}</span>
+                      </span>
+                      {hasAnsweredCurrent && isRightOption && (
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 shrink-0">
+                          <CheckCircle2 className="w-4 h-4" />
+                          Correct
+                        </span>
+                      )}
+                      {hasAnsweredCurrent && isSelected && !isRightOption && (
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-red-700 shrink-0">
+                          <XCircle className="w-4 h-4" />
+                          Selected
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {hasAnsweredCurrent && (
+                <div className="rounded-xl bg-neutral-50 border border-neutral-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <p className="text-xs font-semibold text-neutral-900">
+                      {isAnswerCorrect(currentQuestion, selectedAnswer)
+                        ? 'Correct Concept Applied'
+                        : 'Concept Review'}
+                    </p>
+                    <p className="text-xs text-neutral-600 leading-relaxed">
+                      {currentQuestion.explanation}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleNext}
+                    className="px-4 py-2 rounded-lg bg-neutral-900 text-white text-xs font-medium hover:bg-neutral-800 transition-colors shrink-0 whitespace-nowrap cursor-pointer"
+                  >
+                    {currentIndex + 1 < questions.length ? 'Next Question' : 'Complete Assessment'}
+                  </button>
+                </div>
+              )}
+            </section>
+
+            <aside className="lg:col-span-4 space-y-4">
+              {quizConfig.timerEnabled && (
+                <div
+                  aria-live="polite"
+                  className={`bg-white border rounded-xl p-4 space-y-2.5 ${
+                    isTimerLow ? 'border-red-300' : 'border-neutral-200'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-neutral-600 flex items-center gap-1.5">
+                      <Clock className={`w-3.5 h-3.5 ${isTimerLow ? 'text-red-600' : 'text-neutral-500'}`} />
+                      {quizConfig.timerMode === 'per_question' ? 'Question Timer Law' : 'Quiz Timer Law'}
+                    </span>
+                    <span className={`font-medium ${isTimerLow ? 'text-red-700' : 'text-neutral-500'}`}>
+                      {isTimerLow ? 'Final Seconds' : 'Enforced'}
+                    </span>
+                  </div>
+                  <p
+                    className={`text-2xl font-semibold font-mono tabular-nums ${
+                      isTimerLow ? 'text-red-700' : 'text-neutral-900'
+                    }`}
+                  >
+                    {formatSecondsMMSS(secondsLeft)}
+                  </p>
+                  <div className="h-1.5 w-full bg-neutral-100 rounded-full overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        isTimerLow ? 'bg-red-600' : 'bg-neutral-900'
+                      }`}
+                      style={{ width: `${timerProgressPercent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="bg-white border border-neutral-200 rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-neutral-900 flex items-center gap-1.5">
+                    <Camera className="w-3.5 h-3.5 text-red-600" />
+                    Proctoring Camera
+                  </span>
+                  <span className="font-medium text-emerald-700 flex items-center gap-1">
+                    {isAdminRecordingClip ? (
+                      <>
+                        <span className="w-2 h-2 rounded-full bg-red-600 animate-pulse" />
+                        Recording Clip
+                      </>
+                    ) : cameraReady ? (
+                      <>
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        Active
+                      </>
+                    ) : (
+                      'Reconnect Needed'
+                    )}
+                  </span>
+                </div>
+
+                <div className="rounded-lg overflow-hidden bg-neutral-950 aspect-video flex items-center justify-center">
+                  {cameraReady ? (
+                    <video
+                      ref={videoRef}
+                      autoPlay
+                      muted
+                      playsInline
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void startQuizCamera()}
+                      className="text-xs text-white px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 cursor-pointer"
+                    >
+                      Enable Camera
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-neutral-500">
+                  Admin can capture a snapshot or short video clip during your quiz session.
+                </p>
+              </div>
+
+              <div className="bg-white border border-neutral-200 rounded-xl p-4 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-neutral-900">Question Progress</span>
+                  <span className="font-mono tabular-nums text-neutral-500">
+                    {Object.keys(answers).length}/{questions.length}
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {questions.map((q, idx) => {
+                    const answered = answers[q.id] !== undefined;
+                    const isCurrent = idx === currentIndex;
+                    return (
+                      <div
+                        key={q.id}
+                        className={`h-8 rounded-md flex items-center justify-center text-xs font-mono tabular-nums border ${
+                          isCurrent
+                            ? 'border-neutral-900 bg-neutral-900 text-white font-semibold'
+                            : answered
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                              : 'border-neutral-200 bg-neutral-50 text-neutral-500'
+                        }`}
+                      >
+                        {idx + 1}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </aside>
+          </div>
         ) : (
           <section
             aria-label="Quiz results"
-            className="bg-white border border-neutral-200 rounded-2xl p-6 space-y-6"
+            className="bg-white border border-neutral-200 rounded-xl p-6 space-y-6"
           >
-            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-neutral-100 pb-5">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-neutral-200 pb-5">
               <div className="flex items-center gap-3">
-                <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-700">
-                  <Award className="w-6 h-6" />
+                <div
+                  className={`w-12 h-12 rounded-xl border flex items-center justify-center ${
+                    timedOut
+                      ? 'bg-red-50 border-red-200 text-red-700'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                  }`}
+                >
+                  {timedOut ? <AlertTriangle className="w-6 h-6" /> : <Award className="w-6 h-6" />}
                 </div>
                 <div>
-                  <h2 className="text-xl font-semibold text-neutral-900 font-mono tabular-nums">
-                    {timedOut ? 'Time Expired — ' : ''}Quiz Complete: {summary.percentage}%
-                  </h2>
+                  <h1 className="text-xl font-semibold text-neutral-900 font-mono tabular-nums">
+                    {timedOut ? 'Timer Expired — ' : 'Assessment Complete: '}
+                    {summary.percentage}%
+                  </h1>
                   <p className="text-sm text-neutral-600">
                     You answered {summary.totalCorrect} out of {summary.totalQuestions} questions correctly.
+                    {stats ? ` Best score: ${stats.bestPercentage}% (${stats.attempts} attempts).` : ''}
                   </p>
                 </div>
               </div>
@@ -515,61 +1334,103 @@ export function BasicsCommunitiesQuiz({
               <button
                 type="button"
                 onClick={handleRetake}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-neutral-900 text-white text-xs font-medium hover:bg-neutral-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
-                <RotateCcw className="w-4 h-4" />
+                <RotateCcw className="w-3.5 h-3.5" />
                 Retake Quiz
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
               {Object.entries(summary.byCategory)
                 .filter(([, score]) => score.total > 0)
-                .map(([catName, score]) => (
-                  <div key={catName} className="rounded-xl border border-neutral-200 bg-neutral-50 p-4">
-                    <p className="text-xs font-medium text-neutral-500 capitalize">{catName}</p>
-                    <p className="text-lg font-semibold text-neutral-900 font-mono tabular-nums mt-0.5">
-                      {score.correct} / {score.total}
-                    </p>
-                  </div>
-                ))}
-            </div>
-
-            <div className="space-y-3">
-              <h3 className="text-sm font-semibold text-neutral-900">Answer Review</h3>
-              <div className="space-y-2.5">
-                {questions.map((q, index) => {
-                  const chosen = answers[q.id];
-                  const correct = isAnswerCorrect(q, chosen);
+                .map(([catName, score]) => {
+                  const pct = Math.round((score.correct / score.total) * 100);
                   return (
-                    <div
-                      key={q.id}
-                      className="rounded-xl border border-neutral-200 p-4 space-y-1.5 text-xs"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="font-semibold text-neutral-900">
-                          {index + 1}. {q.prompt}
-                        </span>
-                        <span
-                          className={`font-medium shrink-0 ${
-                            correct ? 'text-emerald-700' : 'text-red-700'
-                          }`}
-                        >
-                          {correct ? 'Correct' : 'Missed'}
-                        </span>
+                    <div key={catName} className="rounded-xl border border-neutral-200 bg-neutral-50 p-4 space-y-1">
+                      <p className="text-xs font-medium text-neutral-500 capitalize">{catName}</p>
+                      <div className="flex items-baseline justify-between">
+                        <p className="text-lg font-semibold text-neutral-900 font-mono tabular-nums">
+                          {score.correct} / {score.total}
+                        </p>
+                        <span className="text-xs font-mono tabular-nums text-neutral-600">{pct}%</span>
                       </div>
-                      <p className="text-neutral-600">
-                        Correct answer: <span className="font-medium text-neutral-800">{q.options[q.correctIndex]}</span>
-                      </p>
-                      <p className="text-neutral-500">{q.explanation}</p>
                     </div>
                   );
                 })}
+            </div>
+
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-neutral-900">Educational Concept Review</h2>
+                <div className="flex items-center gap-1 p-1 bg-neutral-100 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setReviewFilter('all')}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                      reviewFilter === 'all'
+                        ? 'bg-white text-neutral-900 shadow-xs'
+                        : 'text-neutral-600 hover:text-neutral-900'
+                    }`}
+                  >
+                    All ({questions.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReviewFilter('missed')}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                      reviewFilter === 'missed'
+                        ? 'bg-white text-neutral-900 shadow-xs'
+                        : 'text-neutral-600 hover:text-neutral-900'
+                    }`}
+                  >
+                    Missed ({questions.length - summary.totalCorrect})
+                  </button>
+                </div>
               </div>
+
+              {filteredReviewQuestions.length === 0 ? (
+                <div className="rounded-xl border border-neutral-200 p-6 text-center text-xs text-emerald-700 font-medium">
+                  Every question in this section was answered correctly.
+                </div>
+              ) : (
+                <div className="divide-y divide-neutral-200 border border-neutral-200 rounded-xl">
+                  {filteredReviewQuestions.map((q, index) => {
+                    const chosen = answers[q.id];
+                    const correct = isAnswerCorrect(q, chosen);
+                    return (
+                      <div key={q.id} className="p-4 space-y-1.5 text-xs">
+                        <div className="flex items-start justify-between gap-3">
+                          <span className="font-semibold text-neutral-900">
+                            {index + 1}. {q.prompt}
+                          </span>
+                          <span
+                            className={`font-medium shrink-0 ${
+                              correct ? 'text-emerald-700' : 'text-red-700'
+                            }`}
+                          >
+                            {correct ? 'Correct' : chosen === undefined ? 'Unanswered' : 'Missed'}
+                          </span>
+                        </div>
+                        {chosen !== undefined && !correct && (
+                          <p className="text-red-700">
+                            Your answer: <span className="font-medium">{q.options[chosen]}</span>
+                          </p>
+                        )}
+                        <p className="text-neutral-700">
+                          Correct answer:{' '}
+                          <span className="font-medium text-neutral-900">{q.options[q.correctIndex]}</span>
+                        </p>
+                        <p className="text-neutral-600">{q.explanation}</p>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </section>
         )}
-      </div>
-    </main>
+      </main>
+    </div>
   );
 }

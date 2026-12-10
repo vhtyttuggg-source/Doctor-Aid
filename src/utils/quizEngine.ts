@@ -85,3 +85,14 @@ export function computeQuizSummary(
     byCategory,
   };
 }
+
+export function getCategoryStudyGuide(category: string): string {
+  const normalized = category.trim().toLowerCase();
+  if (normalized === 'basics') {
+    return 'Focus on clear communication, confidentiality, and verifying workspace rules before acting.';
+  }
+  if (normalized === 'communities') {
+    return 'Focus on welcoming newcomers, constructive disagreement, shared norms, and respectful feedback.';
+  }
+  return 'Read each scenario carefully, weigh practical impact, and apply core principles.';
+}

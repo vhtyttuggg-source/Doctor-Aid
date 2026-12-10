@@ -2,13 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BASICS_COMMUNITIES_QUESTIONS } from '../data/basicsCommunitiesQuiz';
 import {
+  computeDeadlineMs,
+  computeRemainingSecondsFromDeadline,
   DEFAULT_QUIZ_CONFIG,
   formatSecondsMMSS,
   isAllowedSoundUrl,
+  isDeadlineExpired,
   parseQuizImportText,
   validateAndNormalizeQuizConfig,
 } from './quizConfig';
-import { computeQuizSummary, getQuestionsForTopic, isAnswerCorrect } from './quizEngine';
+import {
+  computeQuizSummary,
+  getCategoryStudyGuide,
+  getQuestionsForTopic,
+  isAnswerCorrect,
+} from './quizEngine';
 
 test('topic filter returns all, basics, or communities questions', () => {
   const all = getQuestionsForTopic(BASICS_COMMUNITIES_QUESTIONS, 'all');
@@ -84,4 +92,21 @@ test('parseQuizImportText parses valid JSON and CSV quizzes and rejects invalid 
     timerSeconds: 2,
   });
   assert.equal(badValidation.valid, false);
+});
+
+test('timer law helpers enforce deadlines accurately across time elapsed', () => {
+  const started = 1_000_000;
+  const deadline = computeDeadlineMs(started, 60);
+  assert.equal(deadline, started + 60_000);
+  assert.equal(computeRemainingSecondsFromDeadline(deadline, started + 15_000), 45);
+  assert.equal(isDeadlineExpired(deadline, started + 59_500), false);
+  assert.equal(computeRemainingSecondsFromDeadline(deadline, started + 60_000), 0);
+  assert.equal(isDeadlineExpired(deadline, started + 60_000), true);
+  assert.equal(isDeadlineExpired(deadline, started + 90_000), true);
+});
+
+test('getCategoryStudyGuide provides educational guidance for quiz topics', () => {
+  assert.ok(getCategoryStudyGuide('basics').length > 10);
+  assert.ok(getCategoryStudyGuide('communities').length > 10);
+  assert.ok(getCategoryStudyGuide('custom').length > 10);
 });

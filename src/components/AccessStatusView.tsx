@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
-import { Clock, LogOut, ShieldAlert } from 'lucide-react';
+import { Ban, Clock, LogOut, ShieldAlert } from 'lucide-react';
 import { getSupabaseClient, supabase } from '../lib/supabase';
-import { fetchMyAccessRequest, type AccessRequestDoc } from '../services/accessService';
+import {
+  checkUserBlockedStatus,
+  fetchMyAccessRequest,
+  type AccessRequestDoc,
+} from '../services/accessService';
 import { AuthMedia } from './AuthMedia';
 import { BasicsCommunitiesQuiz } from './BasicsCommunitiesQuiz';
 import { VerificationGateModal } from './VerificationGateModal';
@@ -14,14 +18,22 @@ interface AccessStatusViewProps {
 
 export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps) {
   const [requestDoc, setRequestDoc] = useState<AccessRequestDoc | null>(null);
+  const [blockedState, setBlockedState] = useState<{ blocked: boolean; reason: string | null }>({
+    blocked: false,
+    reason: null,
+  });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [showResubmitModal, setShowResubmitModal] = useState(false);
 
   const refreshStatus = useCallback(async () => {
     try {
-      const nextDoc = await fetchMyAccessRequest(user.id);
+      const [nextDoc, blockInfo] = await Promise.all([
+        fetchMyAccessRequest(user.id),
+        checkUserBlockedStatus(user.id),
+      ]);
       setRequestDoc(nextDoc);
+      setBlockedState(blockInfo);
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to check verification status.');
@@ -40,13 +52,25 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
     }
 
     const channel = supabase
-      .channel(`access-request-${user.id}`)
+      .channel(`access-status-${user.id}`)
       .on(
         'postgres_changes',
         {
           event: '*',
           schema: 'public',
           table: 'access_requests',
+          filter: `uid=eq.${user.id}`,
+        },
+        () => {
+          void refreshStatus();
+        },
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'users',
           filter: `uid=eq.${user.id}`,
         },
         () => {
@@ -61,7 +85,7 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
   }, [refreshStatus, user.id]);
 
   useEffect(() => {
-    if (!requestDoc || requestDoc.status !== 'pending') {
+    if (!requestDoc || (requestDoc.status !== 'pending' && requestDoc.status !== 'blocked')) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -83,6 +107,45 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
         <div className="text-center space-y-3">
           <div className="text-5xl animate-pulse" aria-hidden="true">📕</div>
           <p className="text-sm text-neutral-600">Checking admin permission status...</p>
+        </div>
+      </main>
+    );
+  }
+
+  if (blockedState.blocked || requestDoc?.status === 'blocked') {
+    return (
+      <main className="min-h-dvh w-full bg-neutral-50 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-red-200 rounded-2xl p-6 space-y-5">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-red-50 border border-red-200 flex items-center justify-center text-red-700 shrink-0">
+              <Ban className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <h1 className="text-lg font-semibold text-neutral-900">Account Blocked</h1>
+              <p className="text-xs text-neutral-600">
+                Your access has been restricted by an administrator. You cannot enter the waiting room or quiz until unblocked.
+              </p>
+            </div>
+          </div>
+
+          {blockedState.reason && (
+            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
+              <span className="font-semibold block mb-0.5">Administrator Notice</span>
+              <span>{blockedState.reason}</span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-3 pt-2 border-t border-neutral-100">
+            <span className="text-xs text-neutral-500 truncate">{user.email}</span>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-neutral-300 text-neutral-800 text-xs font-medium hover:bg-neutral-50 transition-colors cursor-pointer shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Sign Out
+            </button>
+          </div>
         </div>
       </main>
     );
@@ -140,6 +203,9 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
         uid={user.id}
         userName={requestDoc.name}
         userEmail={requestDoc.email}
+        onBlocked={(reason) => {
+          setBlockedState({ blocked: true, reason });
+        }}
         onSignOut={handleSignOut}
       />
     );
@@ -149,7 +215,7 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
 
   return (
     <main className="min-h-dvh w-full bg-neutral-50 flex items-center justify-center p-6">
-      <div className="max-w-lg w-full bg-white border border-neutral-200 rounded-2xl shadow-sm p-6 space-y-5">
+      <div className="max-w-lg w-full bg-white border border-neutral-200 rounded-2xl p-6 space-y-5">
         {loadError && (
           <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
             {loadError}
@@ -166,15 +232,13 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
               <p className="text-xs text-neutral-600">
                 {isRejected
                   ? 'The administrator declined this request. You may resubmit updated verification.'
-                  : 'You are in the waiting room. Once the admin approves your request, you will be taken straight to the Basics & Communities quiz.'}
+                  : 'You are in the waiting room. Once the admin approves your request, you will be taken straight to the quiz.'}
               </p>
             </div>
           </div>
           <span
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium ${
-              isRejected
-                ? 'bg-red-100 text-red-800'
-                : 'bg-amber-100 text-amber-800'
+            className={`inline-flex items-center gap-1 text-xs font-medium shrink-0 ${
+              isRejected ? 'text-red-700' : 'text-amber-700'
             }`}
           >
             {isRejected ? (

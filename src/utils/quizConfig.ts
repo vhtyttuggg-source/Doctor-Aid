@@ -19,14 +19,30 @@ export const MAX_QUIZ_QUESTIONS = 100;
 
 export const DEFAULT_QUIZ_CONFIG: QuizConfig = {
   title: 'Basics & Communities Quiz',
-  description: 'Review core workspace basics and community standards.',
-  timerEnabled: false,
+  description: 'Interactive educational assessment covering core workspace principles and community standards.',
+  timerEnabled: true,
   timerMode: 'per_quiz',
   timerSeconds: 300,
   timerSoundUrl: null,
   questions: BASICS_COMMUNITIES_QUESTIONS,
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
+
+export function computeDeadlineMs(startedAtMs: number, timerSeconds: number): number {
+  const clamped = Math.max(MIN_TIMER_SECONDS, Math.min(MAX_TIMER_SECONDS, Math.floor(timerSeconds)));
+  return startedAtMs + clamped * 1000;
+}
+
+export function computeRemainingSecondsFromDeadline(deadlineMs: number, nowMs = Date.now()): number {
+  if (!Number.isFinite(deadlineMs)) return 0;
+  const diffMs = deadlineMs - nowMs;
+  if (diffMs <= 0) return 0;
+  return Math.ceil(diffMs / 1000);
+}
+
+export function isDeadlineExpired(deadlineMs: number, nowMs = Date.now()): boolean {
+  return computeRemainingSecondsFromDeadline(deadlineMs, nowMs) <= 0;
+}
 
 export function formatSecondsMMSS(totalSeconds: number): string {
   const clamped = Math.max(0, Math.floor(totalSeconds));

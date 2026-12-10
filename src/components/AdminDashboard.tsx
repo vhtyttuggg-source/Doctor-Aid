@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
 import {
   AlertTriangle,
+  Ban,
   Check,
   CheckCircle2,
   ClipboardList,
@@ -13,33 +14,42 @@ import {
   ShieldCheck,
   Trash2,
   Users,
+  Video,
   Volume2,
   X,
   XCircle,
 } from 'lucide-react';
 import { getSupabaseClient, supabase } from '../lib/supabase';
 import {
+  blockUserAccount,
+  createQuizCaptureCommand,
   deleteAccessRequest,
   deleteAdminMedia,
+  fetchActiveQuizSessions,
   fetchAdminMedia,
   fetchAdminUids,
   fetchAllAccessRequests,
   fetchAllUsers,
   fetchCameraFeedback,
+  fetchQuizCaptureCommands,
   fetchQuizConfig,
   reviewAccessRequest,
   saveQuizConfig,
+  unblockUserAccount,
   uploadAdminPhoto,
   uploadAdminSound,
   type AccessRequestDoc,
   type AccessStatus,
   type AdminMediaItem,
   type CameraFeedbackEntry,
+  type QuizCaptureCommand,
+  type QuizSessionEntry,
   type UserDirectoryEntry,
 } from '../services/accessService';
 import { isAdminEmail } from '../utils/bookGate';
 import { DEFAULT_QUIZ_CONFIG, formatSecondsMMSS, type QuizConfig } from '../utils/quizConfig';
 import { AuthMedia } from './AuthMedia';
+import { LiveQuizMonitorPanel } from './admin/LiveQuizMonitorPanel';
 import { PicturesPanel, SoundsPanel } from './admin/MediaManagerPanels';
 import { QuizTimerManager } from './admin/QuizTimerManager';
 
@@ -48,7 +58,7 @@ interface AdminDashboardProps {
   onResetToBook: () => void;
 }
 
-type AdminSection = 'approvals' | 'users' | 'pictures' | 'sounds' | 'quiz';
+type AdminSection = 'approvals' | 'live-quiz' | 'users' | 'pictures' | 'sounds' | 'quiz';
 type FilterTab = 'all' | AccessStatus;
 type UserFilterTab = 'all' | AccessStatus | 'unsubmitted';
 
@@ -59,6 +69,8 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
   const [adminUids, setAdminUids] = useState<string[]>([]);
   const [mediaItems, setMediaItems] = useState<AdminMediaItem[]>([]);
   const [quizConfig, setQuizConfig] = useState<QuizConfig>(DEFAULT_QUIZ_CONFIG);
+  const [quizSessions, setQuizSessions] = useState<QuizSessionEntry[]>([]);
+  const [captureCommands, setCaptureCommands] = useState<QuizCaptureCommand[]>([]);
   const [cameraFeedback, setCameraFeedback] = useState<CameraFeedbackEntry[]>([]);
 
   const [loading, setLoading] = useState(true);
@@ -73,18 +85,23 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
 
   const loadWorkspaceData = useCallback(async () => {
     try {
-      const [reqList, userList, adminList, mediaList, loadedQuiz] = await Promise.all([
-        fetchAllAccessRequests(),
-        fetchAllUsers(),
-        fetchAdminUids(),
-        fetchAdminMedia(),
-        fetchQuizConfig(),
-      ]);
+      const [reqList, userList, adminList, mediaList, loadedQuiz, sessionsList, commandsList] =
+        await Promise.all([
+          fetchAllAccessRequests(),
+          fetchAllUsers(),
+          fetchAdminUids(),
+          fetchAdminMedia(),
+          fetchQuizConfig(),
+          fetchActiveQuizSessions(),
+          fetchQuizCaptureCommands(),
+        ]);
       setRequests(reqList);
       setUsers(userList);
       setAdminUids(adminList);
       setMediaItems(mediaList);
       setQuizConfig(loadedQuiz);
+      setQuizSessions(sessionsList);
+      setCaptureCommands(commandsList);
       setActionError(null);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to load dashboard data.');
@@ -97,7 +114,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
     void loadWorkspaceData();
     const timer = window.setInterval(() => {
       void loadWorkspaceData();
-    }, 10000);
+    }, 6000);
     return () => {
       window.clearInterval(timer);
     };
@@ -120,6 +137,20 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'users' },
+        () => {
+          void loadWorkspaceData();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'quiz_sessions' },
+        () => {
+          void loadWorkspaceData();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'quiz_capture_commands' },
         () => {
           void loadWorkspaceData();
         },
@@ -149,7 +180,10 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
     };
   }, [adminUser.id]);
 
-  const handleDecision = async (requestId: string, decision: 'approved' | 'rejected') => {
+  const handleDecision = async (
+    requestId: string,
+    decision: 'approved' | 'rejected' | 'blocked' | 'pending',
+  ) => {
     setBusyActionId(`review:${requestId}`);
     setActionError(null);
     try {
@@ -157,8 +191,53 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
       setRequests((prev) =>
         prev.map((item) => (item.uid === requestId ? updated : item)),
       );
+      if (decision === 'approved' || decision === 'blocked') {
+        void loadWorkspaceData();
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to update status.');
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleBlockUser = async (uid: string, reason?: string) => {
+    setBusyActionId(`block:${uid}`);
+    setActionError(null);
+    try {
+      await blockUserAccount(uid, adminUser.id, reason);
+      await loadWorkspaceData();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to block user.');
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleUnblockUser = async (uid: string) => {
+    setBusyActionId(`block:${uid}`);
+    setActionError(null);
+    try {
+      await unblockUserAccount(uid, adminUser.id);
+      await loadWorkspaceData();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to unblock user.');
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleTriggerQuizCapture = async (targetUid: string, commandType: 'photo' | 'video') => {
+    setBusyActionId(`capture:${commandType}:${targetUid}`);
+    setActionError(null);
+    try {
+      const created = await createQuizCaptureCommand({
+        targetUid,
+        requestedBy: adminUser.id,
+        commandType,
+        durationSeconds: 5,
+      });
+      setCaptureCommands((prev) => [created, ...prev]);
     } finally {
       setBusyActionId(null);
     }
@@ -250,6 +329,17 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
 
   const adminUidSet = useMemo(() => new Set(adminUids), [adminUids]);
 
+  const blockedUids = useMemo(() => {
+    const set = new Set<string>();
+    for (const u of users) {
+      if (u.isBlocked) set.add(u.uid);
+    }
+    for (const req of requests) {
+      if (req.status === 'blocked') set.add(req.uid);
+    }
+    return set;
+  }, [users, requests]);
+
   const directoryRows = useMemo(() => {
     const mergedMap = new Map<
       string,
@@ -258,6 +348,8 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
         email: string;
         name: string;
         createdAt: string | null;
+        isBlocked: boolean;
+        blockedReason: string | null;
         request: AccessRequestDoc | null;
         isAdmin: boolean;
       }
@@ -270,6 +362,8 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
         email: u.email,
         name: req?.name || '',
         createdAt: u.createdAt,
+        isBlocked: u.isBlocked || req?.status === 'blocked',
+        blockedReason: u.blockedReason,
         request: req,
         isAdmin: isAdminEmail(u.email, true) || adminUidSet.has(u.uid),
       });
@@ -282,6 +376,8 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
           email: req.email,
           name: req.name,
           createdAt: req.createdAt ?? null,
+          isBlocked: req.status === 'blocked',
+          blockedReason: null,
           request: req,
           isAdmin: isAdminEmail(req.email, true) || adminUidSet.has(req.uid),
         });
@@ -303,7 +399,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
     return directoryRows.filter((row) => {
-      const status = row.request?.status ?? 'unsubmitted';
+      const status = row.isBlocked ? 'blocked' : row.request?.status ?? 'unsubmitted';
       if (userFilter !== 'all' && status !== userFilter) return false;
       if (!q) return true;
       return `${row.name} ${row.email} ${row.uid}`.toLowerCase().includes(q);
@@ -312,6 +408,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
 
   const pendingCount = requests.filter((r) => r.status === 'pending').length;
   const approvedCount = requests.filter((r) => r.status === 'approved').length;
+  const activeQuizCount = quizSessions.filter((s) => s.status === 'in_progress').length;
   const photoCount = mediaItems.filter((m) => m.kind === 'photo').length;
   const soundAndRecordingCount = mediaItems.filter((m) => m.kind !== 'photo').length;
   const adminSounds = mediaItems.filter((m) => m.kind === 'sound');
@@ -323,6 +420,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
     icon: typeof ClipboardList;
   }> = [
     { id: 'approvals', label: 'Approvals', count: pendingCount, icon: ShieldCheck },
+    { id: 'live-quiz', label: 'Live Quiz', count: activeQuizCount, icon: Video },
     { id: 'users', label: 'Users', count: directoryRows.length, icon: Users },
     { id: 'pictures', label: 'Pictures', count: photoCount, icon: ImageIcon },
     { id: 'sounds', label: 'Sounds', count: soundAndRecordingCount, icon: Volume2 },
@@ -469,7 +567,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
             <section aria-label="Access approvals" className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-1 p-1 bg-neutral-100 rounded-lg overflow-x-auto">
-                  {(['pending', 'approved', 'rejected', 'all'] as FilterTab[]).map((tab) => (
+                  {(['pending', 'approved', 'rejected', 'blocked', 'all'] as FilterTab[]).map((tab) => (
                     <button
                       key={tab}
                       type="button"
@@ -511,7 +609,9 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
               ) : (
                 <div className="space-y-4">
                   {filteredRequests.map((req) => {
-                    const isBusy = busyActionId === `review:${req.uid}`;
+                    const isBusy =
+                      busyActionId === `review:${req.uid}` || busyActionId === `block:${req.uid}`;
+                    const isBlocked = req.status === 'blocked' || blockedUids.has(req.uid);
                     return (
                       <article
                         key={req.uid}
@@ -534,7 +634,12 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                             </div>
 
                             <div className="flex items-center gap-1.5 text-xs font-medium">
-                              {req.status === 'approved' ? (
+                              {isBlocked ? (
+                                <span className="inline-flex items-center gap-1 text-red-700">
+                                  <Ban className="w-3.5 h-3.5" />
+                                  Blocked by Administrator
+                                </span>
+                              ) : req.status === 'approved' ? (
                                 <span className="inline-flex items-center gap-1 text-emerald-700">
                                   <CheckCircle2 className="w-3.5 h-3.5" />
                                   Approved for Quiz Access
@@ -569,13 +674,34 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                             </button>
                             <button
                               type="button"
-                              disabled={isBusy || req.status === 'rejected'}
+                              disabled={isBusy || req.status === 'rejected' || isBlocked}
                               onClick={() => void handleDecision(req.uid, 'rejected')}
-                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-neutral-200 bg-white text-neutral-800 text-xs font-medium hover:bg-neutral-50 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                             >
                               <X className="w-3.5 h-3.5" />
                               Deny
                             </button>
+                            {isBlocked ? (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleUnblockUser(req.uid)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-medium hover:bg-emerald-100 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                              >
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                                Unblock
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleBlockUser(req.uid)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                              >
+                                <Ban className="w-3.5 h-3.5" />
+                                Block User
+                              </button>
+                            )}
                           </div>
                         </div>
 
@@ -633,13 +759,24 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                 </section>
               )}
             </section>
+          ) : section === 'live-quiz' ? (
+            <LiveQuizMonitorPanel
+              sessions={quizSessions}
+              commands={captureCommands}
+              busyActionId={busyActionId}
+              blockedUids={blockedUids}
+              onTriggerCapture={handleTriggerQuizCapture}
+              onBlockUser={handleBlockUser}
+              onUnblockUser={handleUnblockUser}
+              onRefresh={loadWorkspaceData}
+            />
           ) : section === 'users' ? (
             <section aria-label="Manage users" className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-base font-semibold text-neutral-900">User Directory</h2>
                   <p className="text-xs text-neutral-500">
-                    Manage registered accounts, grant or revoke access, or reset a user verification request.
+                    Manage registered accounts, approve or block users, or reset a user verification request.
                   </p>
                 </div>
 
@@ -663,6 +800,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                         { id: 'approved', label: 'Approved' },
                         { id: 'pending', label: 'Pending' },
                         { id: 'rejected', label: 'Denied' },
+                        { id: 'blocked', label: 'Blocked' },
                         { id: 'unsubmitted', label: 'No Request' },
                       ] as const
                     ).map((tab) => (
@@ -704,6 +842,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                         const req = row.request;
                         const isReviewing = busyActionId === `review:${row.uid}`;
                         const isRemoving = busyActionId === `remove-req:${row.uid}`;
+                        const isBlocking = busyActionId === `block:${row.uid}`;
                         return (
                           <tr key={row.uid} className="hover:bg-neutral-50/70">
                             <td className="py-3 px-4">
@@ -718,7 +857,12 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                               {row.isAdmin ? 'Admin' : 'Member'}
                             </td>
                             <td className="py-3 px-4">
-                              {req ? (
+                              {row.isBlocked ? (
+                                <span className="inline-flex items-center gap-1 font-medium text-red-700">
+                                  <Ban className="w-3.5 h-3.5" />
+                                  Blocked
+                                </span>
+                              ) : req ? (
                                 <span
                                   className={`inline-flex items-center gap-1 font-medium capitalize ${
                                     req.status === 'approved'
@@ -745,55 +889,76 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                               {row.createdAt ? new Date(row.createdAt).toLocaleDateString() : '—'}
                             </td>
                             <td className="py-3 px-4 text-right">
-                              {req ? (
+                              {!row.isAdmin ? (
                                 <div className="inline-flex items-center justify-end gap-1.5">
-                                  {req.status !== 'approved' && (
+                                  {req && req.status !== 'approved' && !row.isBlocked && (
                                     <button
                                       type="button"
-                                      disabled={isReviewing}
+                                      disabled={isReviewing || isBlocking}
                                       onClick={() => void handleDecision(row.uid, 'approved')}
                                       className="px-2.5 py-1 rounded-md bg-emerald-600 text-white font-medium hover:bg-emerald-700 disabled:opacity-40 cursor-pointer"
                                     >
                                       Approve
                                     </button>
                                   )}
-                                  {req.status !== 'rejected' && (
+                                  {req && req.status !== 'rejected' && !row.isBlocked && (
                                     <button
                                       type="button"
-                                      disabled={isReviewing}
+                                      disabled={isReviewing || isBlocking}
                                       onClick={() => void handleDecision(row.uid, 'rejected')}
                                       className="px-2.5 py-1 rounded-md border border-neutral-200 text-neutral-700 font-medium hover:bg-neutral-50 disabled:opacity-40 cursor-pointer"
                                     >
                                       Deny
                                     </button>
                                   )}
-                                  {confirmRemoveUid === row.uid ? (
+                                  {row.isBlocked ? (
                                     <button
                                       type="button"
-                                      disabled={isRemoving}
-                                      onClick={() => void handleRemoveAccessRequest(row.uid)}
-                                      className="px-2.5 py-1 rounded-md bg-red-600 text-white font-medium hover:bg-red-700 disabled:opacity-40 cursor-pointer"
+                                      disabled={isBlocking}
+                                      onClick={() => void handleUnblockUser(row.uid)}
+                                      className="px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-emerald-800 font-medium hover:bg-emerald-100 disabled:opacity-40 cursor-pointer"
                                     >
-                                      {isRemoving ? 'Resetting...' : 'Confirm Reset'}
+                                      Unblock
                                     </button>
                                   ) : (
                                     <button
                                       type="button"
-                                      onClick={() => setConfirmRemoveUid(row.uid)}
-                                      title="Reset verification submission"
-                                      aria-label={`Reset verification request for ${row.email}`}
-                                      className="p-1.5 rounded-md border border-neutral-200 text-neutral-500 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                                      disabled={isBlocking}
+                                      onClick={() => void handleBlockUser(row.uid)}
+                                      className="px-2.5 py-1 rounded-md bg-red-600 text-white font-medium hover:bg-red-700 disabled:opacity-40 cursor-pointer"
                                     >
-                                      {req.status === 'approved' ? (
-                                        <RotateCcw className="w-3.5 h-3.5" />
-                                      ) : (
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      )}
+                                      Block
                                     </button>
+                                  )}
+                                  {req && (
+                                    confirmRemoveUid === row.uid ? (
+                                      <button
+                                        type="button"
+                                        disabled={isRemoving}
+                                        onClick={() => void handleRemoveAccessRequest(row.uid)}
+                                        className="px-2.5 py-1 rounded-md bg-red-700 text-white font-medium hover:bg-red-800 disabled:opacity-40 cursor-pointer"
+                                      >
+                                        {isRemoving ? 'Resetting...' : 'Confirm Reset'}
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmRemoveUid(row.uid)}
+                                        title="Reset verification submission"
+                                        aria-label={`Reset verification request for ${row.email}`}
+                                        className="p-1.5 rounded-md border border-neutral-200 text-neutral-500 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                                      >
+                                        {req.status === 'approved' ? (
+                                          <RotateCcw className="w-3.5 h-3.5" />
+                                        ) : (
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        )}
+                                      </button>
+                                    )
                                   )}
                                 </div>
                               ) : (
-                                <span className="text-neutral-400">Awaiting photo</span>
+                                <span className="text-neutral-400">Protected</span>
                               )}
                             </td>
                           </tr>

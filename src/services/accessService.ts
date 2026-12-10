@@ -7,7 +7,7 @@ import {
   type QuizConfig,
 } from '../utils/quizConfig';
 
-export type AccessStatus = 'pending' | 'approved' | 'rejected';
+export type AccessStatus = 'pending' | 'approved' | 'rejected' | 'blocked';
 
 export interface AccessRequestDoc {
   uid: string;
@@ -56,7 +56,36 @@ interface CameraFeedbackRow {
 export interface UserDirectoryEntry {
   uid: string;
   email: string;
+  isBlocked: boolean;
+  blockedReason: string | null;
+  blockedAt: string | null;
   createdAt: string | null;
+}
+
+export interface QuizSessionEntry {
+  uid: string;
+  userName: string;
+  userEmail: string;
+  cameraReady: boolean;
+  status: 'in_progress' | 'completed' | 'timed_out' | 'blocked';
+  currentQuestionIndex: number;
+  totalQuestions: number;
+  timerSecondsRemaining: number | null;
+  startedAt: string;
+  lastSeenAt: string;
+}
+
+export interface QuizCaptureCommand {
+  id: string;
+  targetUid: string;
+  commandType: 'photo' | 'video';
+  durationSeconds: number;
+  status: 'pending' | 'capturing' | 'completed' | 'failed';
+  requestedBy: string;
+  resultMediaUrl: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  completedAt: string | null;
 }
 
 export interface AdminMediaItem {
@@ -420,7 +449,7 @@ export async function fetchAllAccessRequests(): Promise<AccessRequestDoc[]> {
 export async function reviewAccessRequest(
   requestId: string,
   adminUid: string,
-  decision: 'approved' | 'rejected',
+  decision: 'approved' | 'rejected' | 'blocked' | 'pending',
 ): Promise<AccessRequestDoc> {
   const supabase = getSupabaseClient();
   const { data, error } = await supabase
@@ -437,7 +466,163 @@ export async function reviewAccessRequest(
   if (error || !data) {
     throw new Error(error?.message || 'Failed to update status');
   }
+
+  if (decision === 'approved') {
+    await supabase
+      .from('users')
+      .update({
+        is_blocked: false,
+        blocked_reason: null,
+        blocked_at: null,
+        blocked_by: null,
+      })
+      .eq('uid', requestId);
+  } else if (decision === 'blocked') {
+    await supabase
+      .from('users')
+      .update({
+        is_blocked: true,
+        blocked_reason: 'Blocked by administrator',
+        blocked_at: new Date().toISOString(),
+        blocked_by: adminUid,
+      })
+      .eq('uid', requestId);
+  }
+
   return mapAccessRequestRow(data as AccessRequestRow);
+}
+
+export async function blockUserAccount(
+  uid: string,
+  adminUid: string,
+  reason = 'Blocked by administrator',
+): Promise<void> {
+  const supabase = getSupabaseClient();
+  const now = new Date().toISOString();
+  const cleanReason = reason.trim().slice(0, 300) || 'Blocked by administrator';
+
+  const { error: userErr } = await supabase
+    .from('users')
+    .update({
+      is_blocked: true,
+      blocked_reason: cleanReason,
+      blocked_at: now,
+      blocked_by: adminUid,
+    })
+    .eq('uid', uid);
+
+  if (userErr && userErr.code !== '42703' && userErr.code !== 'PGRST204') {
+    throw new Error(userErr.message || 'Failed to block user');
+  }
+
+  const { error: reqErr } = await supabase
+    .from('access_requests')
+    .update({
+      status: 'blocked',
+      reviewed_by: adminUid,
+      updated_at: now,
+    })
+    .eq('uid', uid);
+
+  if (reqErr && reqErr.code !== 'PGRST116') {
+    if (reqErr.message?.includes('access_requests_status_check')) {
+      throw new Error('Run updated supabase/schema.sql in Supabase SQL Editor to enable user blocking.');
+    }
+    throw new Error(reqErr.message || 'Failed to update user access status to blocked');
+  }
+
+  await supabase
+    .from('quiz_sessions')
+    .update({ status: 'blocked', last_seen_at: now })
+    .eq('uid', uid);
+}
+
+export async function unblockUserAccount(
+  uid: string,
+  adminUid: string,
+): Promise<void> {
+  const supabase = getSupabaseClient();
+  const now = new Date().toISOString();
+
+  const { error: userErr } = await supabase
+    .from('users')
+    .update({
+      is_blocked: false,
+      blocked_reason: null,
+      blocked_at: null,
+      blocked_by: null,
+    })
+    .eq('uid', uid);
+
+  if (userErr && userErr.code !== '42703' && userErr.code !== 'PGRST204') {
+    throw new Error(userErr.message || 'Failed to unblock user');
+  }
+
+  const { data: existingReq } = await supabase
+    .from('access_requests')
+    .select('status')
+    .eq('uid', uid)
+    .maybeSingle();
+
+  if (existingReq && (existingReq as { status: AccessStatus }).status === 'blocked') {
+    const { error: reqErr } = await supabase
+      .from('access_requests')
+      .update({
+        status: 'pending',
+        reviewed_by: adminUid,
+        updated_at: now,
+      })
+      .eq('uid', uid);
+
+    if (reqErr) {
+      throw new Error(reqErr.message || 'Failed to unblock access request');
+    }
+  }
+
+  await supabase
+    .from('quiz_sessions')
+    .delete()
+    .eq('uid', uid);
+}
+
+export async function checkUserBlockedStatus(
+  uid: string,
+): Promise<{ blocked: boolean; reason: string | null }> {
+  if (!isSupabaseConfigured) {
+    return { blocked: false, reason: null };
+  }
+  const supabase = getSupabaseClient();
+
+  const { data: userRow, error: userErr } = await supabase
+    .from('users')
+    .select('is_blocked, blocked_reason')
+    .eq('uid', uid)
+    .maybeSingle();
+
+  if (!userErr && userRow) {
+    const row = userRow as { is_blocked?: boolean; blocked_reason?: string | null };
+    if (row.is_blocked) {
+      return {
+        blocked: true,
+        reason: row.blocked_reason || 'Your account has been blocked by an administrator.',
+      };
+    }
+  }
+
+  const { data: reqRow } = await supabase
+    .from('access_requests')
+    .select('status')
+    .eq('uid', uid)
+    .maybeSingle();
+
+  if (reqRow && (reqRow as { status: string }).status === 'blocked') {
+    return {
+      blocked: true,
+      reason: 'Your account has been blocked by an administrator.',
+    };
+  }
+
+  return { blocked: false, reason: null };
 }
 
 export async function reportCameraBlockedFeedback(payload: {
@@ -471,21 +656,53 @@ export async function fetchAllUsers(): Promise<UserDirectoryEntry[]> {
   const supabase = getSupabaseClient();
   const { data, error } = await supabase
     .from('users')
-    .select('uid, email, created_at')
+    .select('uid, email, is_blocked, blocked_reason, blocked_at, created_at')
     .order('created_at', { ascending: false })
     .limit(200);
 
   if (error) {
+    if (error.code === '42703' || error.code === 'PGRST204') {
+      const { data: fallbackData, error: fallbackError } = await supabase
+        .from('users')
+        .select('uid, email, created_at')
+        .order('created_at', { ascending: false })
+        .limit(200);
+
+      if (fallbackError) {
+        throw new Error(fallbackError.message || 'Failed to load users');
+      }
+
+      return ((fallbackData ?? []) as Array<{ uid: string; email: string; created_at: string | null }>).map(
+        (row) => ({
+          uid: row.uid,
+          email: row.email,
+          isBlocked: false,
+          blockedReason: null,
+          blockedAt: null,
+          createdAt: row.created_at,
+        }),
+      );
+    }
     throw new Error(error.message || 'Failed to load users');
   }
 
-  return ((data ?? []) as Array<{ uid: string; email: string; created_at: string | null }>).map(
-    (row) => ({
-      uid: row.uid,
-      email: row.email,
-      createdAt: row.created_at,
-    }),
-  );
+  return (
+    (data ?? []) as Array<{
+      uid: string;
+      email: string;
+      is_blocked?: boolean;
+      blocked_reason?: string | null;
+      blocked_at?: string | null;
+      created_at: string | null;
+    }>
+  ).map((row) => ({
+    uid: row.uid,
+    email: row.email,
+    isBlocked: Boolean(row.is_blocked),
+    blockedReason: row.blocked_reason ?? null,
+    blockedAt: row.blocked_at ?? null,
+    createdAt: row.created_at,
+  }));
 }
 
 export async function fetchAdminUids(): Promise<string[]> {
@@ -774,4 +991,216 @@ export async function fetchCameraFeedback(): Promise<CameraFeedbackEntry[]> {
     throw new Error(error.message || 'Failed to load camera feedback');
   }
   return ((data ?? []) as CameraFeedbackRow[]).map(mapCameraFeedbackRow);
+}
+
+export async function upsertMyQuizSession(params: {
+  uid: string;
+  userName: string;
+  userEmail: string;
+  cameraReady: boolean;
+  status: 'in_progress' | 'completed' | 'timed_out' | 'blocked';
+  currentQuestionIndex: number;
+  totalQuestions: number;
+  timerSecondsRemaining: number | null;
+}): Promise<void> {
+  if (!isSupabaseConfigured) return;
+  const supabase = getSupabaseClient();
+  const now = new Date().toISOString();
+
+  const { error } = await supabase.from('quiz_sessions').upsert(
+    {
+      uid: params.uid,
+      user_name: params.userName.trim().slice(0, 100) || params.userEmail,
+      user_email: params.userEmail,
+      camera_ready: params.cameraReady,
+      status: params.status,
+      current_question_index: Math.max(0, Math.floor(params.currentQuestionIndex)),
+      total_questions: Math.max(0, Math.floor(params.totalQuestions)),
+      timer_seconds_remaining:
+        params.timerSecondsRemaining === null ? null : Math.max(0, Math.floor(params.timerSecondsRemaining)),
+      last_seen_at: now,
+    },
+    { onConflict: 'uid' },
+  );
+
+  if (error && error.code !== 'PGRST205') {
+    // Non-fatal heartbeat failure
+  }
+}
+
+export async function fetchActiveQuizSessions(): Promise<QuizSessionEntry[]> {
+  if (!isSupabaseConfigured) return [];
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('quiz_sessions')
+    .select('*')
+    .order('last_seen_at', { ascending: false })
+    .limit(100);
+
+  if (error) {
+    if (error.code === 'PGRST205') return [];
+    throw new Error(error.message || 'Failed to load live quiz sessions');
+  }
+
+  return (
+    (data ?? []) as Array<{
+      uid: string;
+      user_name: string;
+      user_email: string;
+      camera_ready: boolean;
+      status: 'in_progress' | 'completed' | 'timed_out' | 'blocked';
+      current_question_index: number;
+      total_questions: number;
+      timer_seconds_remaining: number | null;
+      started_at: string;
+      last_seen_at: string;
+    }>
+  ).map((row) => ({
+    uid: row.uid,
+    userName: row.user_name,
+    userEmail: row.user_email,
+    cameraReady: Boolean(row.camera_ready),
+    status: row.status,
+    currentQuestionIndex: row.current_question_index,
+    totalQuestions: row.total_questions,
+    timerSecondsRemaining: row.timer_seconds_remaining,
+    startedAt: row.started_at,
+    lastSeenAt: row.last_seen_at,
+  }));
+}
+
+function mapQuizCaptureCommand(row: {
+  id: string;
+  target_uid: string;
+  command_type: 'photo' | 'video';
+  duration_seconds: number;
+  status: 'pending' | 'capturing' | 'completed' | 'failed';
+  requested_by: string;
+  result_media_url: string | null;
+  error_message: string | null;
+  created_at: string;
+  completed_at: string | null;
+}): QuizCaptureCommand {
+  return {
+    id: row.id,
+    targetUid: row.target_uid,
+    commandType: row.command_type,
+    durationSeconds: row.duration_seconds,
+    status: row.status,
+    requestedBy: row.requested_by,
+    resultMediaUrl: row.result_media_url,
+    errorMessage: row.error_message,
+    createdAt: row.created_at,
+    completedAt: row.completed_at,
+  };
+}
+
+export async function createQuizCaptureCommand(params: {
+  targetUid: string;
+  requestedBy: string;
+  commandType: 'photo' | 'video';
+  durationSeconds?: number;
+}): Promise<QuizCaptureCommand> {
+  const supabase = getSupabaseClient();
+  const id =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `cmd_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
+      : `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const durationSeconds = Math.max(2, Math.min(15, Math.floor(params.durationSeconds ?? 5)));
+
+  const { data, error } = await supabase
+    .from('quiz_capture_commands')
+    .insert({
+      id,
+      target_uid: params.targetUid,
+      command_type: params.commandType,
+      duration_seconds: durationSeconds,
+      status: 'pending',
+      requested_by: params.requestedBy,
+      created_at: new Date().toISOString(),
+    })
+    .select('*')
+    .single();
+
+  if (error) {
+    if (error.code === 'PGRST205') {
+      throw new Error(
+        'Live quiz camera table not found. Run updated supabase/schema.sql in Supabase SQL Editor.',
+      );
+    }
+    throw new Error(error.message || 'Failed to send camera capture command');
+  }
+
+  return mapQuizCaptureCommand(data as Parameters<typeof mapQuizCaptureCommand>[0]);
+}
+
+export async function fetchQuizCaptureCommands(targetUid?: string): Promise<QuizCaptureCommand[]> {
+  if (!isSupabaseConfigured) return [];
+  const supabase = getSupabaseClient();
+  let query = supabase
+    .from('quiz_capture_commands')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(50);
+
+  if (targetUid) {
+    query = query.eq('target_uid', targetUid);
+  }
+
+  const { data, error } = await query;
+  if (error) {
+    if (error.code === 'PGRST205') return [];
+    throw new Error(error.message || 'Failed to load capture commands');
+  }
+
+  return ((data ?? []) as Array<Parameters<typeof mapQuizCaptureCommand>[0]>).map(
+    mapQuizCaptureCommand,
+  );
+}
+
+export async function fetchMyPendingQuizCaptureCommands(uid: string): Promise<QuizCaptureCommand[]> {
+  if (!isSupabaseConfigured) return [];
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('quiz_capture_commands')
+    .select('*')
+    .eq('target_uid', uid)
+    .eq('status', 'pending')
+    .order('created_at', { ascending: true })
+    .limit(10);
+
+  if (error) {
+    if (error.code === 'PGRST205') return [];
+    return [];
+  }
+
+  return ((data ?? []) as Array<Parameters<typeof mapQuizCaptureCommand>[0]>).map(
+    mapQuizCaptureCommand,
+  );
+}
+
+export async function updateQuizCaptureCommandStatus(
+  id: string,
+  patch: {
+    status: 'pending' | 'capturing' | 'completed' | 'failed';
+    resultMediaUrl?: string | null;
+    errorMessage?: string | null;
+  },
+): Promise<void> {
+  if (!isSupabaseConfigured) return;
+  const supabase = getSupabaseClient();
+  const updateBody: Record<string, unknown> = {
+    status: patch.status,
+  };
+  if (patch.resultMediaUrl !== undefined) {
+    updateBody.result_media_url = patch.resultMediaUrl;
+  }
+  if (patch.errorMessage !== undefined) {
+    updateBody.error_message = patch.errorMessage;
+  }
+  if (patch.status === 'completed' || patch.status === 'failed') {
+    updateBody.completed_at = new Date().toISOString();
+  }
+
+  await supabase.from('quiz_capture_commands').update(updateBody).eq('id', id);
 }
