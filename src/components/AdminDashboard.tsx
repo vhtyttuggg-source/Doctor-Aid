@@ -1,53 +1,106 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
-import { AlertTriangle, Check, LogOut, ShieldCheck, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ClipboardList,
+  Clock,
+  Image as ImageIcon,
+  LogOut,
+  RotateCcw,
+  Search,
+  ShieldCheck,
+  Trash2,
+  Users,
+  Volume2,
+  X,
+  XCircle,
+} from 'lucide-react';
 import { getSupabaseClient, supabase } from '../lib/supabase';
 import {
+  deleteAccessRequest,
+  deleteAdminMedia,
+  fetchAdminMedia,
+  fetchAdminUids,
   fetchAllAccessRequests,
+  fetchAllUsers,
   fetchCameraFeedback,
+  fetchQuizConfig,
   reviewAccessRequest,
+  saveQuizConfig,
+  uploadAdminSound,
   type AccessRequestDoc,
   type AccessStatus,
+  type AdminMediaItem,
   type CameraFeedbackEntry,
+  type UserDirectoryEntry,
 } from '../services/accessService';
+import { ADMIN_EMAIL } from '../utils/bookGate';
+import { DEFAULT_QUIZ_CONFIG, formatSecondsMMSS, type QuizConfig } from '../utils/quizConfig';
 import { AuthMedia } from './AuthMedia';
+import { PicturesPanel, SoundsPanel } from './admin/MediaManagerPanels';
+import { QuizTimerManager } from './admin/QuizTimerManager';
 
 interface AdminDashboardProps {
   adminUser: User;
   onResetToBook: () => void;
 }
 
+type AdminSection = 'approvals' | 'users' | 'pictures' | 'sounds' | 'quiz';
 type FilterTab = 'all' | AccessStatus;
+type UserFilterTab = 'all' | AccessStatus | 'unsubmitted';
 
 export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps) {
+  const [section, setSection] = useState<AdminSection>('approvals');
   const [requests, setRequests] = useState<AccessRequestDoc[]>([]);
+  const [users, setUsers] = useState<UserDirectoryEntry[]>([]);
+  const [adminUids, setAdminUids] = useState<string[]>([]);
+  const [mediaItems, setMediaItems] = useState<AdminMediaItem[]>([]);
+  const [quizConfig, setQuizConfig] = useState<QuizConfig>(DEFAULT_QUIZ_CONFIG);
   const [cameraFeedback, setCameraFeedback] = useState<CameraFeedbackEntry[]>([]);
+
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<FilterTab>('pending');
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [approvalSearch, setApprovalSearch] = useState('');
+  const [userFilter, setUserFilter] = useState<UserFilterTab>('all');
+  const [userSearch, setUserSearch] = useState('');
+
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [confirmRemoveUid, setConfirmRemoveUid] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const loadRequests = useCallback(async () => {
+  const loadWorkspaceData = useCallback(async () => {
     try {
-      const list = await fetchAllAccessRequests();
-      setRequests(list);
+      const [reqList, userList, adminList, mediaList, loadedQuiz] = await Promise.all([
+        fetchAllAccessRequests(),
+        fetchAllUsers(),
+        fetchAdminUids(),
+        fetchAdminMedia(),
+        fetchQuizConfig(),
+      ]);
+      setRequests(reqList);
+      setUsers(userList);
+      setAdminUids(adminList);
+      setMediaItems(mediaList);
+      setQuizConfig(loadedQuiz);
       setActionError(null);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to load access requests.');
+      setActionError(err instanceof Error ? err.message : 'Failed to load dashboard data.');
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadRequests();
+    void loadWorkspaceData();
     const timer = window.setInterval(() => {
-      void loadRequests();
-    }, 8000);
+      void loadWorkspaceData();
+    }, 10000);
     return () => {
       window.clearInterval(timer);
     };
-  }, [loadRequests]);
+  }, [loadWorkspaceData]);
 
   useEffect(() => {
     if (!supabase) {
@@ -55,16 +108,19 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
     }
 
     const channel = supabase
-      .channel('admin-access-requests')
+      .channel('admin-workspace-sync')
       .on(
         'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'access_requests',
-        },
+        { event: '*', schema: 'public', table: 'access_requests' },
         () => {
-          void loadRequests();
+          void loadWorkspaceData();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'users' },
+        () => {
+          void loadWorkspaceData();
         },
       )
       .subscribe();
@@ -72,7 +128,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
     return () => {
       void supabase?.removeChannel(channel);
     };
-  }, [loadRequests]);
+  }, [loadWorkspaceData]);
 
   useEffect(() => {
     let active = true;
@@ -93,7 +149,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
   }, [adminUser.id]);
 
   const handleDecision = async (requestId: string, decision: 'approved' | 'rejected') => {
-    setBusyId(requestId);
+    setBusyActionId(`review:${requestId}`);
     setActionError(null);
     try {
       const updated = await reviewAccessRequest(requestId, adminUser.id, decision);
@@ -103,8 +159,69 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to update status.');
     } finally {
-      setBusyId(null);
+      setBusyActionId(null);
     }
+  };
+
+  const handleRemoveAccessRequest = async (uid: string) => {
+    setBusyActionId(`remove-req:${uid}`);
+    setActionError(null);
+    try {
+      await deleteAccessRequest(uid);
+      setRequests((prev) => prev.filter((r) => r.uid !== uid));
+      setConfirmRemoveUid(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to remove access request.');
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleDeleteMedia = async (uid: string, filename: string) => {
+    setBusyActionId(`delete:${uid}/${filename}`);
+    setActionError(null);
+    try {
+      await deleteAdminMedia(uid, filename);
+      setMediaItems((prev) =>
+        prev.filter((item) => !(item.uid === uid && item.filename === filename)),
+      );
+      if (uid === 'admin-sounds' && quizConfig.timerSoundUrl === `/api/media/sounds/${filename}`) {
+        setQuizConfig((prev) => ({ ...prev, timerSoundUrl: null }));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to delete media file.');
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleUploadSound = async (file: File, label: string) => {
+    setActionError(null);
+    const created = await uploadAdminSound(file, label);
+    setMediaItems((prev) => [created, ...prev]);
+  };
+
+  const handleSaveQuiz = async (nextConfig: Omit<QuizConfig, 'updatedAt'>) => {
+    setBusyActionId('quiz-save');
+    setActionError(null);
+    try {
+      const saved = await saveQuizConfig(nextConfig);
+      setQuizConfig(saved);
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleSelectTimerSound = async (soundUrl: string) => {
+    await handleSaveQuiz({
+      title: quizConfig.title,
+      description: quizConfig.description,
+      timerEnabled: quizConfig.timerEnabled,
+      timerMode: quizConfig.timerMode,
+      timerSeconds: quizConfig.timerSeconds,
+      timerSoundUrl: soundUrl,
+      questions: quizConfig.questions,
+    });
   };
 
   const handleSignOut = async () => {
@@ -112,178 +229,604 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
     onResetToBook();
   };
 
-  const filteredRequests =
-    filter === 'all' ? requests : requests.filter((r) => r.status === filter);
+  const requestsByUid = useMemo(() => {
+    const map = new Map<string, AccessRequestDoc>();
+    for (const r of requests) map.set(r.uid, r);
+    return map;
+  }, [requests]);
+
+  const usersByUid = useMemo(() => {
+    const map = new Map<string, UserDirectoryEntry>();
+    for (const u of users) map.set(u.uid, u);
+    return map;
+  }, [users]);
+
+  const adminUidSet = useMemo(() => new Set(adminUids), [adminUids]);
+
+  const directoryRows = useMemo(() => {
+    const mergedMap = new Map<
+      string,
+      {
+        uid: string;
+        email: string;
+        name: string;
+        createdAt: string | null;
+        request: AccessRequestDoc | null;
+        isAdmin: boolean;
+      }
+    >();
+
+    for (const u of users) {
+      const req = requestsByUid.get(u.uid) ?? null;
+      mergedMap.set(u.uid, {
+        uid: u.uid,
+        email: u.email,
+        name: req?.name || '',
+        createdAt: u.createdAt,
+        request: req,
+        isAdmin: u.email === ADMIN_EMAIL || adminUidSet.has(u.uid),
+      });
+    }
+
+    for (const req of requests) {
+      if (!mergedMap.has(req.uid)) {
+        mergedMap.set(req.uid, {
+          uid: req.uid,
+          email: req.email,
+          name: req.name,
+          createdAt: req.createdAt ?? null,
+          request: req,
+          isAdmin: req.email === ADMIN_EMAIL || adminUidSet.has(req.uid),
+        });
+      }
+    }
+
+    return Array.from(mergedMap.values());
+  }, [users, requests, requestsByUid, adminUidSet]);
+
+  const filteredRequests = useMemo(() => {
+    const q = approvalSearch.trim().toLowerCase();
+    return requests.filter((r) => {
+      if (filter !== 'all' && r.status !== filter) return false;
+      if (!q) return true;
+      return `${r.name} ${r.email} ${r.info}`.toLowerCase().includes(q);
+    });
+  }, [requests, filter, approvalSearch]);
+
+  const filteredUsers = useMemo(() => {
+    const q = userSearch.trim().toLowerCase();
+    return directoryRows.filter((row) => {
+      const status = row.request?.status ?? 'unsubmitted';
+      if (userFilter !== 'all' && status !== userFilter) return false;
+      if (!q) return true;
+      return `${row.name} ${row.email} ${row.uid}`.toLowerCase().includes(q);
+    });
+  }, [directoryRows, userFilter, userSearch]);
 
   const pendingCount = requests.filter((r) => r.status === 'pending').length;
+  const approvedCount = requests.filter((r) => r.status === 'approved').length;
+  const photoCount = mediaItems.filter((m) => m.kind === 'photo').length;
+  const soundAndRecordingCount = mediaItems.filter((m) => m.kind !== 'photo').length;
+  const adminSounds = mediaItems.filter((m) => m.kind === 'sound');
+
+  const navItems: Array<{
+    id: AdminSection;
+    label: string;
+    count: number | string;
+    icon: typeof ClipboardList;
+  }> = [
+    { id: 'approvals', label: 'Approvals', count: pendingCount, icon: ShieldCheck },
+    { id: 'users', label: 'Users', count: directoryRows.length, icon: Users },
+    { id: 'pictures', label: 'Pictures', count: photoCount, icon: ImageIcon },
+    { id: 'sounds', label: 'Sounds', count: soundAndRecordingCount, icon: Volume2 },
+    { id: 'quiz', label: 'Quiz & Timer', count: quizConfig.questions.length, icon: ClipboardList },
+  ];
 
   return (
-    <main className="min-h-dvh w-full bg-neutral-50 p-6">
-      <div className="max-w-5xl mx-auto space-y-6">
-        <header className="flex flex-wrap items-center justify-between gap-4 bg-white border border-neutral-200 rounded-2xl p-5">
-          <div className="flex items-center gap-3">
-            <span className="text-3xl" aria-hidden="true">📕</span>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-lg font-semibold text-neutral-900">
-                  Admin Access Review
-                </h1>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200 text-xs font-medium">
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  Admin
-                </span>
-              </div>
-              <p className="text-xs text-neutral-600">{adminUser.email}</p>
-            </div>
-          </div>
+    <div className="min-h-dvh w-full bg-neutral-50 text-neutral-900 flex flex-col">
+      <header className="bg-white border-b border-neutral-200 px-6 py-3.5 flex items-center justify-between gap-8">
+        <span className="text-base font-bold tracking-tight text-neutral-900 whitespace-nowrap shrink-0">
+          Book Page Admin
+        </span>
 
+        <nav
+          aria-label="Primary workspace navigation"
+          className="hidden lg:flex items-center gap-6 text-sm font-medium text-neutral-600"
+        >
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setSection(item.id)}
+              className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                section === item.id
+                  ? 'text-neutral-900 underline underline-offset-8 decoration-2 decoration-red-600'
+                  : 'hover:text-neutral-900'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+
+        <div className="flex items-center gap-3 shrink-0">
+          <span className="hidden sm:inline text-xs text-neutral-500 truncate max-w-[200px]">
+            {adminUser.email}
+          </span>
           <button
             type="button"
             onClick={handleSignOut}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-neutral-300 bg-white text-neutral-800 text-sm font-medium hover:bg-neutral-50 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-neutral-200 bg-white text-neutral-800 text-xs font-medium hover:bg-neutral-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <LogOut className="w-4 h-4" />
+            <LogOut className="w-3.5 h-3.5" />
             Sign Out
           </button>
-        </header>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {(['pending', 'approved', 'rejected', 'all'] as FilterTab[]).map((tab) => (
-            <button
-              key={tab}
-              type="button"
-              onClick={() => setFilter(tab)}
-              className={`px-3.5 py-1.5 rounded-xl text-sm font-medium capitalize transition-colors cursor-pointer ${
-                filter === tab
-                  ? 'bg-neutral-900 text-white'
-                  : 'bg-white border border-neutral-200 text-neutral-700 hover:bg-neutral-100'
-              }`}
-            >
-              {tab}
-              {tab === 'pending' && pendingCount > 0 ? ` (${pendingCount})` : ''}
-            </button>
-          ))}
         </div>
+      </header>
 
-        {actionError && (
-          <p role="alert" className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5">
-            {actionError}
-          </p>
-        )}
+      <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 flex flex-col lg:flex-row gap-6">
+        <aside className="lg:w-60 shrink-0 space-y-4">
+          <nav
+            aria-label="Admin sections"
+            className="flex lg:flex-col gap-1 overflow-x-auto pb-1 lg:pb-0"
+          >
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSection(item.id)}
+                  className={`flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    active
+                      ? 'bg-neutral-900 text-white'
+                      : 'text-neutral-700 hover:bg-neutral-200/60'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{item.label}</span>
+                  </span>
+                  <span
+                    className={`font-mono tabular-nums text-xs ${
+                      active ? 'text-neutral-300' : 'text-neutral-500'
+                    }`}
+                  >
+                    {item.count}
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
 
-        {loading ? (
-          <div className="bg-white border border-neutral-200 rounded-2xl p-12 text-center text-sm text-neutral-500">
-            Loading verification submissions...
+          <div className="hidden lg:block bg-white border border-neutral-200 rounded-xl p-4 space-y-2.5 text-xs">
+            <p className="font-semibold text-neutral-900">Active Quiz Status</p>
+            <p className="text-neutral-600 truncate">{quizConfig.title}</p>
+            <div className="pt-2 border-t border-neutral-100 flex items-center justify-between text-neutral-500">
+              <span>Questions</span>
+              <span className="font-mono tabular-nums font-semibold text-neutral-900">
+                {quizConfig.questions.length}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-neutral-500">
+              <span>Timer</span>
+              <span className="font-mono tabular-nums font-semibold text-neutral-900">
+                {quizConfig.timerEnabled
+                  ? `${formatSecondsMMSS(quizConfig.timerSeconds)} (${quizConfig.timerMode === 'per_question' ? 'per Q' : 'total'})`
+                  : 'Off'}
+              </span>
+            </div>
           </div>
-        ) : filteredRequests.length === 0 ? (
-          <div className="bg-white border border-neutral-200 rounded-2xl p-12 text-center text-sm text-neutral-500">
-            No {filter === 'all' ? '' : filter} sign-in requests right now.
+        </aside>
+
+        <main className="flex-1 min-w-0 space-y-6">
+          <div className="grid grid-cols-2 sm:grid-cols-4 bg-white border border-neutral-200 rounded-xl divide-y sm:divide-y-0 sm:divide-x divide-neutral-200">
+            <div className="p-4">
+              <p className="text-xs text-neutral-500">Pending Approvals</p>
+              <p className="text-xl font-semibold text-neutral-900 font-mono tabular-nums mt-1">
+                {pendingCount}
+              </p>
+            </div>
+            <div className="p-4">
+              <p className="text-xs text-neutral-500">Approved Users</p>
+              <p className="text-xl font-semibold text-neutral-900 font-mono tabular-nums mt-1">
+                {approvedCount}
+              </p>
+            </div>
+            <div className="p-4">
+              <p className="text-xs text-neutral-500">Pictures & Sounds</p>
+              <p className="text-xl font-semibold text-neutral-900 font-mono tabular-nums mt-1">
+                {mediaItems.length}
+              </p>
+            </div>
+            <div className="p-4">
+              <p className="text-xs text-neutral-500">Quiz Timer</p>
+              <p className="text-xl font-semibold text-neutral-900 font-mono tabular-nums mt-1">
+                {quizConfig.timerEnabled ? formatSecondsMMSS(quizConfig.timerSeconds) : 'Off'}
+              </p>
+            </div>
           </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-4">
-            {filteredRequests.map((req) => (
-              <article
-                key={req.uid}
-                className="bg-white border border-neutral-200 rounded-2xl p-5 space-y-4"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-4">
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2.5">
-                      <h2 className="text-base font-semibold text-neutral-900">{req.name}</h2>
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-xs font-medium capitalize ${
-                          req.status === 'approved'
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : req.status === 'rejected'
-                              ? 'bg-red-100 text-red-800'
-                              : 'bg-amber-100 text-amber-800'
+
+          {actionError && (
+            <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5">
+              {actionError}
+            </p>
+          )}
+
+          {loading ? (
+            <div className="bg-white border border-neutral-200 rounded-xl p-12 text-center text-sm text-neutral-500">
+              Loading admin workspace...
+            </div>
+          ) : section === 'approvals' ? (
+            <section aria-label="Access approvals" className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-1 p-1 bg-neutral-100 rounded-lg overflow-x-auto">
+                  {(['pending', 'approved', 'rejected', 'all'] as FilterTab[]).map((tab) => (
+                    <button
+                      key={tab}
+                      type="button"
+                      onClick={() => setFilter(tab)}
+                      className={`px-3 py-1.5 rounded-md text-xs font-medium capitalize transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        filter === tab
+                          ? 'bg-white text-neutral-900 shadow-xs'
+                          : 'text-neutral-600 hover:text-neutral-900'
+                      }`}
+                    >
+                      {tab}
+                      {tab === 'pending' && pendingCount > 0 ? ` (${pendingCount})` : ''}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={approvalSearch}
+                    onChange={(e) => setApprovalSearch(e.target.value)}
+                    placeholder="Search requests..."
+                    aria-label="Search access requests"
+                    className="pl-8 pr-3 py-1.5 w-60 rounded-lg border border-neutral-200 bg-white text-xs text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500"
+                  />
+                </div>
+              </div>
+
+              {filteredRequests.length === 0 ? (
+                <div className="bg-white border border-neutral-200 rounded-xl p-12 text-center space-y-1.5">
+                  <p className="text-sm font-medium text-neutral-800">
+                    No {filter === 'all' ? '' : filter} access requests right now
+                  </p>
+                  <p className="text-xs text-neutral-500">
+                    New submissions appear here automatically once users verify their email and capture their photo.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {filteredRequests.map((req) => {
+                    const isBusy = busyActionId === `review:${req.uid}`;
+                    return (
+                      <article
+                        key={req.uid}
+                        className="bg-white border border-neutral-200 rounded-xl p-5 space-y-4"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-4">
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-500">
+                              <h2 className="text-base font-semibold text-neutral-900">{req.name}</h2>
+                              <span aria-hidden="true">·</span>
+                              <span>{req.email}</span>
+                              {req.createdAt && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono tabular-nums">
+                                    {new Date(req.createdAt).toLocaleString()}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1.5 text-xs font-medium">
+                              {req.status === 'approved' ? (
+                                <span className="inline-flex items-center gap-1 text-emerald-700">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  Approved for Quiz Access
+                                </span>
+                              ) : req.status === 'rejected' ? (
+                                <span className="inline-flex items-center gap-1 text-red-700">
+                                  <XCircle className="w-3.5 h-3.5" />
+                                  Denied
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-amber-700">
+                                  <Clock className="w-3.5 h-3.5" />
+                                  Waiting in Waiting Room
+                                </span>
+                              )}
+                            </div>
+
+                            <p className="text-sm text-neutral-700 pt-1 whitespace-pre-wrap">
+                              {req.info}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isBusy || req.status === 'approved'}
+                              onClick={() => void handleDecision(req.uid, 'approved')}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              Approve Access
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy || req.status === 'rejected'}
+                              onClick={() => void handleDecision(req.uid, 'rejected')}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              Deny
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+                          <div className="space-y-1">
+                            <p className="text-xs font-medium text-neutral-600">User Picture</p>
+                            <AuthMedia
+                              kind="photo"
+                              url={req.photoUrl}
+                              alt={`Verification photo for ${req.name}`}
+                              className="w-full h-52 object-cover rounded-lg border border-neutral-200 bg-neutral-100"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <p className="text-xs font-medium text-neutral-600">User Sound & Recording</p>
+                            <AuthMedia
+                              kind="recording"
+                              url={req.recordingUrl}
+                              alt={`Verification recording for ${req.name}`}
+                              className="w-full h-52 object-cover rounded-lg border border-neutral-200 bg-neutral-950"
+                            />
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+
+              {cameraFeedback.length > 0 && (
+                <section
+                  aria-label="Camera blocked feedback"
+                  className="bg-white border border-neutral-200 rounded-xl p-5 space-y-3"
+                >
+                  <div className="flex items-center gap-2 text-sm font-semibold text-neutral-900">
+                    <AlertTriangle className="w-4 h-4 text-amber-600" />
+                    <h2>Blocked-Camera Reports ({cameraFeedback.length})</h2>
+                  </div>
+                  <div className="divide-y divide-neutral-200">
+                    {cameraFeedback.map((entry) => (
+                      <div key={entry.id} className="py-2.5 text-xs space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-neutral-800">{entry.errorName}</span>
+                          <span className="text-neutral-500 font-mono tabular-nums">
+                            {new Date(entry.createdAt).toLocaleString()}
+                          </span>
+                        </div>
+                        <p className="text-neutral-600">{entry.reason}</p>
+                        {entry.note && (
+                          <p className="text-neutral-800 font-medium">User note: {entry.note}</p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </section>
+          ) : section === 'users' ? (
+            <section aria-label="Manage users" className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold text-neutral-900">User Directory</h2>
+                  <p className="text-xs text-neutral-500">
+                    Manage registered accounts, grant or revoke access, or reset a user verification request.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="search"
+                      value={userSearch}
+                      onChange={(e) => setUserSearch(e.target.value)}
+                      placeholder="Search name or email..."
+                      aria-label="Search users"
+                      className="pl-8 pr-3 py-1.5 w-56 rounded-lg border border-neutral-200 bg-white text-xs text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-1 p-1 bg-neutral-100 rounded-lg overflow-x-auto">
+                    {(
+                      [
+                        { id: 'all', label: 'All' },
+                        { id: 'approved', label: 'Approved' },
+                        { id: 'pending', label: 'Pending' },
+                        { id: 'rejected', label: 'Denied' },
+                        { id: 'unsubmitted', label: 'No Request' },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setUserFilter(tab.id)}
+                        className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                          userFilter === tab.id
+                            ? 'bg-white text-neutral-900 shadow-xs'
+                            : 'text-neutral-600 hover:text-neutral-900'
                         }`}
                       >
-                        {req.status}
-                      </span>
-                    </div>
-                    <p className="text-xs text-neutral-500">{req.email}</p>
-                    <p className="text-sm text-neutral-700 pt-1 whitespace-pre-wrap">{req.info}</p>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={busyId === req.uid || req.status === 'approved'}
-                      onClick={() => handleDecision(req.uid, 'approved')}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 disabled:opacity-40 transition-colors cursor-pointer"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyId === req.uid || req.status === 'rejected'}
-                      onClick={() => handleDecision(req.uid, 'rejected')}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-600 text-white text-xs font-medium hover:bg-red-700 disabled:opacity-40 transition-colors cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      Deny
-                    </button>
+                        {tab.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
+              </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="space-y-1">
-                    <p className="text-xs font-medium text-neutral-600">User Picture</p>
-                    <AuthMedia
-                      kind="photo"
-                      url={req.photoUrl}
-                      alt={`Verification photo for ${req.name}`}
-                      className="w-full h-52 object-cover rounded-xl border border-neutral-200 bg-neutral-100"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <p className="text-xs font-medium text-neutral-600">User Recording</p>
-                    <AuthMedia
-                      kind="recording"
-                      url={req.recordingUrl}
-                      alt={`Verification recording for ${req.name}`}
-                      className="w-full h-52 object-cover rounded-xl border border-neutral-200 bg-black"
-                    />
-                  </div>
+              {filteredUsers.length === 0 ? (
+                <div className="bg-white border border-neutral-200 rounded-xl p-12 text-center text-xs text-neutral-500">
+                  No users match the selected filter.
                 </div>
-              </article>
-            ))}
-          </div>
-        )}
-
-        {cameraFeedback.length > 0 && (
-          <section
-            aria-label="Camera blocked feedback"
-            className="bg-white border border-neutral-200 rounded-2xl p-5 space-y-3"
-          >
-            <div className="flex items-center gap-2 text-sm font-semibold text-neutral-900">
-              <AlertTriangle className="w-4 h-4 text-amber-600" />
-              <h2>Recent Blocked-Camera Feedback ({cameraFeedback.length})</h2>
-            </div>
-            <div className="space-y-2">
-              {cameraFeedback.map((entry) => (
-                <div
-                  key={entry.id}
-                  className="rounded-xl bg-neutral-50 border border-neutral-200 px-3.5 py-2.5 text-xs space-y-1"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-neutral-800">{entry.errorName}</span>
-                    <span className="text-neutral-500">
-                      {new Date(entry.createdAt).toLocaleString()}
-                    </span>
-                  </div>
-                  <p className="text-neutral-600">{entry.reason}</p>
-                  {entry.note && (
-                    <p className="text-neutral-800 font-medium">User note: {entry.note}</p>
-                  )}
+              ) : (
+                <div className="bg-white border border-neutral-200 rounded-xl overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-neutral-200 bg-neutral-50 text-neutral-600 font-medium">
+                        <th className="py-2.5 px-4">User</th>
+                        <th className="py-2.5 px-4">Role</th>
+                        <th className="py-2.5 px-4">Access Status</th>
+                        <th className="py-2.5 px-4">Joined</th>
+                        <th className="py-2.5 px-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-200">
+                      {filteredUsers.map((row) => {
+                        const req = row.request;
+                        const isReviewing = busyActionId === `review:${row.uid}`;
+                        const isRemoving = busyActionId === `remove-req:${row.uid}`;
+                        return (
+                          <tr key={row.uid} className="hover:bg-neutral-50/70">
+                            <td className="py-3 px-4">
+                              <p className="font-medium text-neutral-900">
+                                {row.name || row.email}
+                              </p>
+                              <p className="text-neutral-500">
+                                {row.email} · <span className="font-mono">{row.uid.slice(0, 8)}</span>
+                              </p>
+                            </td>
+                            <td className="py-3 px-4 font-medium text-neutral-700">
+                              {row.isAdmin ? 'Admin' : 'Member'}
+                            </td>
+                            <td className="py-3 px-4">
+                              {req ? (
+                                <span
+                                  className={`inline-flex items-center gap-1 font-medium capitalize ${
+                                    req.status === 'approved'
+                                      ? 'text-emerald-700'
+                                      : req.status === 'rejected'
+                                        ? 'text-red-700'
+                                        : 'text-amber-700'
+                                  }`}
+                                >
+                                  {req.status === 'approved' ? (
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                  ) : req.status === 'rejected' ? (
+                                    <XCircle className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Clock className="w-3.5 h-3.5" />
+                                  )}
+                                  {req.status}
+                                </span>
+                              ) : (
+                                <span className="text-neutral-400">Not submitted</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-neutral-500 font-mono tabular-nums whitespace-nowrap">
+                              {row.createdAt ? new Date(row.createdAt).toLocaleDateString() : '—'}
+                            </td>
+                            <td className="py-3 px-4 text-right">
+                              {req ? (
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  {req.status !== 'approved' && (
+                                    <button
+                                      type="button"
+                                      disabled={isReviewing}
+                                      onClick={() => void handleDecision(row.uid, 'approved')}
+                                      className="px-2.5 py-1 rounded-md bg-emerald-600 text-white font-medium hover:bg-emerald-700 disabled:opacity-40 cursor-pointer"
+                                    >
+                                      Approve
+                                    </button>
+                                  )}
+                                  {req.status !== 'rejected' && (
+                                    <button
+                                      type="button"
+                                      disabled={isReviewing}
+                                      onClick={() => void handleDecision(row.uid, 'rejected')}
+                                      className="px-2.5 py-1 rounded-md border border-neutral-200 text-neutral-700 font-medium hover:bg-neutral-50 disabled:opacity-40 cursor-pointer"
+                                    >
+                                      Deny
+                                    </button>
+                                  )}
+                                  {confirmRemoveUid === row.uid ? (
+                                    <button
+                                      type="button"
+                                      disabled={isRemoving}
+                                      onClick={() => void handleRemoveAccessRequest(row.uid)}
+                                      className="px-2.5 py-1 rounded-md bg-red-600 text-white font-medium hover:bg-red-700 disabled:opacity-40 cursor-pointer"
+                                    >
+                                      {isRemoving ? 'Resetting...' : 'Confirm Reset'}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmRemoveUid(row.uid)}
+                                      title="Reset verification submission"
+                                      aria-label={`Reset verification request for ${row.email}`}
+                                      className="p-1.5 rounded-md border border-neutral-200 text-neutral-500 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                                    >
+                                      {req.status === 'approved' ? (
+                                        <RotateCcw className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-neutral-400">Awaiting photo</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
-              ))}
-            </div>
-          </section>
-        )}
+              )}
+            </section>
+          ) : section === 'pictures' ? (
+            <PicturesPanel
+              items={mediaItems}
+              requestsByUid={requestsByUid}
+              usersByUid={usersByUid}
+              busyActionId={busyActionId}
+              onDeleteMedia={handleDeleteMedia}
+              onDecision={handleDecision}
+            />
+          ) : section === 'sounds' ? (
+            <SoundsPanel
+              items={mediaItems}
+              requestsByUid={requestsByUid}
+              usersByUid={usersByUid}
+              activeTimerSoundUrl={quizConfig.timerSoundUrl}
+              busyActionId={busyActionId}
+              onUploadSound={handleUploadSound}
+              onDeleteMedia={handleDeleteMedia}
+              onSelectTimerSound={handleSelectTimerSound}
+            />
+          ) : (
+            <QuizTimerManager
+              quizConfig={quizConfig}
+              sounds={adminSounds}
+              isSaving={busyActionId === 'quiz-save'}
+              onSaveQuiz={handleSaveQuiz}
+            />
+          )}
+        </main>
       </div>
-    </main>
+    </div>
   );
 }

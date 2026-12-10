@@ -5,11 +5,20 @@ import 'dotenv/config';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { ID_PATTERN, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  DEFAULT_QUIZ_CONFIG,
+  validateAndNormalizeQuizConfig,
+  type QuizConfig,
+} from './src/utils/quizConfig.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const UPLOADS_DIR = path.resolve(process.cwd(), '.uploads');
+const ADMIN_SOUNDS_DIR = path.resolve(UPLOADS_DIR, 'admin-sounds');
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const QUIZ_CONFIG_PATH = path.resolve(DATA_DIR, 'quiz-config.json');
 
 const FILENAME_PATTERN = /^(photo|recording)_[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|webm|mp4)$/;
+const SOUND_FILENAME_PATTERN = /^sound_[a-zA-Z0-9_-]{1,80}\.(mp3|wav|ogg|webm|mp4|m4a|aac)$/;
 
 const PHOTO_MIME_EXT: Record<string, string> = {
   'image/jpeg': '.jpg',
@@ -23,6 +32,20 @@ const RECORDING_MIME_EXT: Record<string, string> = {
   'video/mp4': '.mp4',
 };
 
+const SOUND_MIME_EXT: Record<string, string> = {
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/wave': '.wav',
+  'audio/ogg': '.ogg',
+  'audio/webm': '.webm',
+  'video/webm': '.webm',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/aac': '.aac',
+};
+
 const EXT_CONTENT_TYPE: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -30,10 +53,23 @@ const EXT_CONTENT_TYPE: Record<string, string> = {
   '.webp': 'image/webp',
   '.webm': 'video/webm',
   '.mp4': 'video/mp4',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
 };
 
+function requireAdmin(req: AuthRequest, res: Response, next: NextFunction): void {
+  if (!req.user?.isAdmin) {
+    res.status(403).json({ error: 'Administrator access required' });
+    return;
+  }
+  next();
+}
+
 function resolveUserFilePath(uid: string, filename: string): string | null {
-  if (!ID_PATTERN.test(uid) || !FILENAME_PATTERN.test(filename)) {
+  if (uid === 'admin-sounds' || !ID_PATTERN.test(uid) || !FILENAME_PATTERN.test(filename)) {
     return null;
   }
   const userDir = path.resolve(UPLOADS_DIR, uid);
@@ -47,8 +83,114 @@ function resolveUserFilePath(uid: string, filename: string): string | null {
   return filePath;
 }
 
+function resolveSoundFilePath(filename: string): string | null {
+  if (!SOUND_FILENAME_PATTERN.test(filename)) {
+    return null;
+  }
+  const filePath = path.resolve(ADMIN_SOUNDS_DIR, filename);
+  if (!filePath.startsWith(ADMIN_SOUNDS_DIR + path.sep)) {
+    return null;
+  }
+  return filePath;
+}
+
+async function readQuizConfig(): Promise<QuizConfig> {
+  try {
+    const raw = await fs.promises.readFile(QUIZ_CONFIG_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    const validation = validateAndNormalizeQuizConfig(parsed);
+    if (validation.valid && validation.config) {
+      return validation.config;
+    }
+  } catch {
+    // Fall back to default quiz config if file does not exist yet
+  }
+  return DEFAULT_QUIZ_CONFIG;
+}
+
+async function writeQuizConfig(config: QuizConfig): Promise<void> {
+  await fs.promises.mkdir(DATA_DIR, { recursive: true });
+  const tempPath = `${QUIZ_CONFIG_PATH}.tmp`;
+  await fs.promises.writeFile(tempPath, JSON.stringify(config, null, 2), 'utf8');
+  await fs.promises.rename(tempPath, QUIZ_CONFIG_PATH);
+}
+
+interface MediaInventoryItem {
+  id: string;
+  uid: string;
+  filename: string;
+  kind: 'photo' | 'recording' | 'sound';
+  url: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+async function listAllMediaItems(): Promise<MediaInventoryItem[]> {
+  const items: MediaInventoryItem[] = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(UPLOADS_DIR, { withFileTypes: true });
+  } catch {
+    return items;
+  }
+
+  for (const dirEntry of entries) {
+    if (!dirEntry.isDirectory()) continue;
+    const dirName = dirEntry.name;
+
+    if (dirName === 'admin-sounds') {
+      const files = await fs.promises.readdir(ADMIN_SOUNDS_DIR, { withFileTypes: true }).catch(() => []);
+      for (const fileEntry of files) {
+        if (!fileEntry.isFile() || !SOUND_FILENAME_PATTERN.test(fileEntry.name)) continue;
+        const filePath = resolveSoundFilePath(fileEntry.name);
+        if (!filePath) continue;
+        const stat = await fs.promises.stat(filePath).catch(() => null);
+        if (!stat) continue;
+        items.push({
+          id: `admin-sounds/${fileEntry.name}`,
+          uid: 'admin-sounds',
+          filename: fileEntry.name,
+          kind: 'sound',
+          url: `/api/media/sounds/${fileEntry.name}`,
+          sizeBytes: stat.size,
+          createdAt: stat.mtime.toISOString(),
+        });
+      }
+      continue;
+    }
+
+    if (!ID_PATTERN.test(dirName)) continue;
+    const userDir = path.resolve(UPLOADS_DIR, dirName);
+    if (!userDir.startsWith(UPLOADS_DIR + path.sep)) continue;
+
+    const files = await fs.promises.readdir(userDir, { withFileTypes: true }).catch(() => []);
+    for (const fileEntry of files) {
+      if (!fileEntry.isFile() || !FILENAME_PATTERN.test(fileEntry.name)) continue;
+      const filePath = resolveUserFilePath(dirName, fileEntry.name);
+      if (!filePath) continue;
+      const stat = await fs.promises.stat(filePath).catch(() => null);
+      if (!stat) continue;
+      const kind = fileEntry.name.startsWith('photo_') ? 'photo' : 'recording';
+      items.push({
+        id: `${dirName}/${fileEntry.name}`,
+        uid: dirName,
+        filename: fileEntry.name,
+        kind,
+        url: `/api/media/${dirName}/${fileEntry.name}`,
+        sizeBytes: stat.size,
+        createdAt: stat.mtime.toISOString(),
+      });
+    }
+  }
+
+  items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  return items;
+}
+
 async function startServer() {
   await fs.promises.mkdir(UPLOADS_DIR, { recursive: true });
+  await fs.promises.mkdir(ADMIN_SOUNDS_DIR, { recursive: true });
+  await fs.promises.mkdir(DATA_DIR, { recursive: true });
 
   const app = express();
   app.disable('x-powered-by');
@@ -97,6 +239,29 @@ async function startServer() {
     },
   );
 
+  app.get('/api/media/sounds/:filename', requireAuth, async (req: AuthRequest, res: Response) => {
+    const filename = String(req.params.filename || '');
+    const filePath = resolveSoundFilePath(filename);
+    if (!filePath) {
+      res.status(400).json({ error: 'Invalid sound path' });
+      return;
+    }
+
+    try {
+      await fs.promises.access(filePath, fs.constants.R_OK);
+    } catch {
+      res.status(404).json({ error: 'Sound not found' });
+      return;
+    }
+
+    const ext = path.extname(filename).toLowerCase();
+    const contentType = ext === '.webm' ? 'audio/webm' : EXT_CONTENT_TYPE[ext] || 'audio/mpeg';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.sendFile(filePath);
+  });
+
   app.get('/api/media/:uid/:filename', requireAuth, async (req: AuthRequest, res: Response) => {
     const user = req.user!;
     const uid = String(req.params.uid || '');
@@ -125,6 +290,132 @@ async function startServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
     res.sendFile(filePath);
+  });
+
+  app.get('/api/quiz', requireAuth, async (_req: AuthRequest, res: Response) => {
+    const config = await readQuizConfig();
+    res.json(config);
+  });
+
+  app.put(
+    '/api/admin/quiz',
+    requireAuth,
+    requireAdmin,
+    express.json({ limit: '1mb' }),
+    async (req: AuthRequest, res: Response) => {
+      const validation = validateAndNormalizeQuizConfig(req.body);
+      if (!validation.valid || !validation.config) {
+        res.status(400).json({ error: validation.error || 'Invalid quiz configuration' });
+        return;
+      }
+
+      await writeQuizConfig(validation.config);
+      res.json(validation.config);
+    },
+  );
+
+  app.get('/api/admin/media', requireAuth, requireAdmin, async (_req: AuthRequest, res: Response) => {
+    const items = await listAllMediaItems();
+    res.json({ items });
+  });
+
+  app.post(
+    '/api/admin/sounds/upload',
+    requireAuth,
+    requireAdmin,
+    express.raw({
+      type: [
+        'audio/mpeg',
+        'audio/mp3',
+        'audio/wav',
+        'audio/x-wav',
+        'audio/wave',
+        'audio/ogg',
+        'audio/webm',
+        'video/webm',
+        'audio/mp4',
+        'audio/x-m4a',
+        'audio/aac',
+      ],
+      limit: '15mb',
+    }),
+    async (req: AuthRequest, res: Response) => {
+      const rawContentType = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      const ext = SOUND_MIME_EXT[rawContentType];
+      if (!ext) {
+        res.status(415).json({ error: 'Unsupported audio file format' });
+        return;
+      }
+
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: 'Empty sound payload' });
+        return;
+      }
+
+      const rawLabel = typeof req.query.label === 'string' ? req.query.label : '';
+      const slug = rawLabel
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 32);
+      const shortId = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+      const filename = slug ? `sound_${slug}_${shortId}${ext}` : `sound_${shortId}${ext}`;
+
+      const filePath = resolveSoundFilePath(filename);
+      if (!filePath) {
+        res.status(400).json({ error: 'Invalid sound filename' });
+        return;
+      }
+
+      await fs.promises.mkdir(ADMIN_SOUNDS_DIR, { recursive: true });
+      await fs.promises.writeFile(filePath, req.body);
+
+      res.status(201).json({
+        id: `admin-sounds/${filename}`,
+        uid: 'admin-sounds',
+        filename,
+        kind: 'sound',
+        url: `/api/media/sounds/${filename}`,
+        sizeBytes: req.body.length,
+        createdAt: new Date().toISOString(),
+      });
+    },
+  );
+
+  app.delete('/api/admin/media/:uid/:filename', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
+    const uid = String(req.params.uid || '');
+    const filename = String(req.params.filename || '');
+
+    const filePath =
+      uid === 'admin-sounds'
+        ? resolveSoundFilePath(filename)
+        : resolveUserFilePath(uid, filename);
+
+    if (!filePath) {
+      res.status(400).json({ error: 'Invalid media target' });
+      return;
+    }
+
+    try {
+      await fs.promises.unlink(filePath);
+    } catch {
+      res.status(404).json({ error: 'Media file not found' });
+      return;
+    }
+
+    if (uid === 'admin-sounds') {
+      const targetUrl = `/api/media/sounds/${filename}`;
+      const currentQuiz = await readQuizConfig();
+      if (currentQuiz.timerSoundUrl === targetUrl) {
+        await writeQuizConfig({
+          ...currentQuiz,
+          timerSoundUrl: null,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    res.json({ deleted: true });
   });
 
   if (process.env.NODE_ENV !== 'production') {

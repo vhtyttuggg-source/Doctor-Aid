@@ -11,7 +11,11 @@ export interface QuizSummary {
   totalCorrect: number;
   totalQuestions: number;
   percentage: number;
-  byCategory: Record<QuizCategory, CategoryScore>;
+  byCategory: {
+    basics: CategoryScore;
+    communities: CategoryScore;
+    [category: string]: CategoryScore;
+  };
 }
 
 export function getQuestionsForTopic(
@@ -21,7 +25,20 @@ export function getQuestionsForTopic(
   if (topic === 'all') {
     return questions;
   }
-  return questions.filter((q) => q.category === topic);
+  return questions.filter((q) => q.category.toLowerCase() === topic.toLowerCase());
+}
+
+export function getQuizCategories(questions: QuizQuestion[]): string[] {
+  const seen = new Set<string>();
+  const categories: string[] = [];
+  for (const q of questions) {
+    const normalized = q.category.trim().toLowerCase();
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      categories.push(normalized);
+    }
+  }
+  return categories;
 }
 
 export function isAnswerCorrect(question: QuizQuestion, selectedIndex: number | undefined): boolean {
@@ -35,7 +52,11 @@ export function computeQuizSummary(
   questions: QuizQuestion[],
   answers: Record<string, number>,
 ): QuizSummary {
-  const byCategory: Record<QuizCategory, CategoryScore> = {
+  const byCategory: {
+    basics: CategoryScore;
+    communities: CategoryScore;
+    [category: string]: CategoryScore;
+  } = {
     basics: { correct: 0, total: 0 },
     communities: { correct: 0, total: 0 },
   };
@@ -43,10 +64,14 @@ export function computeQuizSummary(
   let totalCorrect = 0;
 
   for (const question of questions) {
-    byCategory[question.category].total += 1;
+    const key = question.category.trim().toLowerCase() || 'general';
+    if (!byCategory[key]) {
+      byCategory[key] = { correct: 0, total: 0 };
+    }
+    byCategory[key].total += 1;
     if (isAnswerCorrect(question, answers[question.id])) {
       totalCorrect += 1;
-      byCategory[question.category].correct += 1;
+      byCategory[key].correct += 1;
     }
   }
 

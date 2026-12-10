@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { fetchProtectedMediaObjectUrl } from '../services/accessService';
 
 interface AuthMediaProps {
-  kind: 'photo' | 'recording';
+  kind: 'photo' | 'recording' | 'sound';
   url: string;
   alt: string;
   className?: string;
@@ -53,14 +53,18 @@ export function AuthMedia({ kind, url, alt, className = '' }: AuthMediaProps) {
 
   if (!objectUrl) {
     return (
-      <div className="flex items-center justify-center bg-neutral-100 text-neutral-400 text-xs rounded-xl p-4 animate-pulse">
+      <div className="flex items-center justify-center bg-neutral-100 text-neutral-400 text-xs rounded-xl p-4">
         Loading {kind}...
       </div>
     );
   }
 
   if (kind === 'photo') {
-    return <img src={objectUrl} alt={alt} className={className} />;
+    return <img src={objectUrl} alt={alt} referrerPolicy="no-referrer" className={className} />;
+  }
+
+  if (kind === 'sound') {
+    return <audio src={objectUrl} controls preload="metadata" aria-label={alt} className={className} />;
   }
 
   return <video src={objectUrl} controls playsInline className={className} />;

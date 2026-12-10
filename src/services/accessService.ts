@@ -1,6 +1,7 @@
 import type { User } from '@supabase/supabase-js';
 import { getAccessToken, getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
 import { isAdminEmail } from '../utils/bookGate';
+import type { QuizConfig } from '../utils/quizConfig';
 
 export type AccessStatus = 'pending' | 'approved' | 'rejected';
 
@@ -285,6 +286,145 @@ export async function reportCameraBlockedFeedback(payload: {
   if (error) {
     throw new Error(error.message || 'Failed to send camera feedback.');
   }
+}
+
+export interface UserDirectoryEntry {
+  uid: string;
+  email: string;
+  createdAt: string | null;
+}
+
+export interface AdminMediaItem {
+  id: string;
+  uid: string;
+  filename: string;
+  kind: 'photo' | 'recording' | 'sound';
+  url: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export async function fetchAllUsers(): Promise<UserDirectoryEntry[]> {
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase
+    .from('users')
+    .select('uid, email, created_at')
+    .order('created_at', { ascending: false })
+    .limit(200);
+
+  if (error) {
+    throw new Error(error.message || 'Failed to load users');
+  }
+
+  return ((data ?? []) as Array<{ uid: string; email: string; created_at: string | null }>).map(
+    (row) => ({
+      uid: row.uid,
+      email: row.email,
+      createdAt: row.created_at,
+    }),
+  );
+}
+
+export async function fetchAdminUids(): Promise<string[]> {
+  const supabase = getSupabaseClient();
+  const { data, error } = await supabase.from('admins').select('uid');
+  if (error) {
+    return [];
+  }
+  return ((data ?? []) as Array<{ uid: string }>).map((row) => row.uid);
+}
+
+export async function deleteAccessRequest(uid: string): Promise<void> {
+  const supabase = getSupabaseClient();
+  const { error } = await supabase.from('access_requests').delete().eq('uid', uid);
+  if (error) {
+    throw new Error(error.message || 'Failed to remove access request');
+  }
+}
+
+export async function fetchAdminMedia(): Promise<AdminMediaItem[]> {
+  const token = await getAccessToken();
+  const res = await fetch('/api/admin/media', {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Failed to load media library');
+  }
+  const data = (await res.json()) as { items?: AdminMediaItem[] };
+  return data.items ?? [];
+}
+
+export async function uploadAdminSound(file: Blob, label?: string): Promise<AdminMediaItem> {
+  const token = await getAccessToken();
+  const contentType = file.type || 'audio/mpeg';
+  const query = label ? `?label=${encodeURIComponent(label)}` : '';
+  const res = await fetch(`/api/admin/sounds/upload${query}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': contentType,
+    },
+    body: file,
+  });
+
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Failed to upload sound');
+  }
+
+  return (await res.json()) as AdminMediaItem;
+}
+
+export async function deleteAdminMedia(uid: string, filename: string): Promise<void> {
+  const token = await getAccessToken();
+  const res = await fetch(
+    `/api/admin/media/${encodeURIComponent(uid)}/${encodeURIComponent(filename)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    },
+  );
+
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Failed to delete media file');
+  }
+}
+
+export async function fetchQuizConfig(): Promise<QuizConfig> {
+  const token = await getAccessToken();
+  const res = await fetch('/api/quiz', {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Failed to load quiz configuration');
+  }
+  return (await res.json()) as QuizConfig;
+}
+
+export async function saveQuizConfig(config: Omit<QuizConfig, 'updatedAt'>): Promise<QuizConfig> {
+  const token = await getAccessToken();
+  const res = await fetch('/api/admin/quiz', {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(config),
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Failed to save quiz configuration');
+  }
+  return (await res.json()) as QuizConfig;
 }
 
 export async function fetchCameraFeedback(): Promise<CameraFeedbackEntry[]> {

@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BASICS_COMMUNITIES_QUESTIONS } from '../data/basicsCommunitiesQuiz';
+import {
+  DEFAULT_QUIZ_CONFIG,
+  formatSecondsMMSS,
+  isAllowedSoundUrl,
+  parseQuizImportText,
+  validateAndNormalizeQuizConfig,
+} from './quizConfig';
 import { computeQuizSummary, getQuestionsForTopic, isAnswerCorrect } from './quizEngine';
 
 test('topic filter returns all, basics, or communities questions', () => {
@@ -41,4 +48,40 @@ test('computeQuizSummary computes overall and per-category scores', () => {
   assert.equal(summary.percentage, 70);
   assert.deepEqual(summary.byCategory.basics, { correct: 5, total: 5 });
   assert.deepEqual(summary.byCategory.communities, { correct: 2, total: 5 });
+});
+
+test('formatSecondsMMSS formats countdown durations cleanly', () => {
+  assert.equal(formatSecondsMMSS(0), '00:00');
+  assert.equal(formatSecondsMMSS(65), '01:05');
+  assert.equal(formatSecondsMMSS(300), '05:00');
+});
+
+test('isAllowedSoundUrl allows empty or safe sound paths and rejects untrusted URLs', () => {
+  assert.equal(isAllowedSoundUrl(null), true);
+  assert.equal(isAllowedSoundUrl('/api/media/sounds/sound_chime_abc123.mp3'), true);
+  assert.equal(isAllowedSoundUrl('javascript:alert(1)'), false);
+  assert.equal(isAllowedSoundUrl('https://evil.example/sound.mp3'), false);
+});
+
+test('parseQuizImportText parses valid JSON and CSV quizzes and rejects invalid ones', () => {
+  const csv = [
+    'category,prompt,option1,option2,option3,option4,correctIndex,explanation',
+    'safety,"Wear PPE?","Never","Always","Only Fridays","Optional",1,"Always wear PPE."',
+  ].join('\n');
+
+  const csvResult = parseQuizImportText(csv, 'safety.csv');
+  assert.equal(csvResult.valid, true);
+  assert.equal(csvResult.partial?.questions.length, 1);
+  assert.equal(csvResult.partial?.questions[0].category, 'safety');
+  assert.equal(csvResult.partial?.questions[0].correctIndex, 1);
+
+  const jsonResult = parseQuizImportText(JSON.stringify(DEFAULT_QUIZ_CONFIG), 'quiz.json');
+  assert.equal(jsonResult.valid, true);
+  assert.equal(jsonResult.partial?.questions.length, 10);
+
+  const badValidation = validateAndNormalizeQuizConfig({
+    ...DEFAULT_QUIZ_CONFIG,
+    timerSeconds: 2,
+  });
+  assert.equal(badValidation.valid, false);
 });

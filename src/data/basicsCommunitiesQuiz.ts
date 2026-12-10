@@ -1,4 +1,4 @@
-export type QuizCategory = 'basics' | 'communities';
+export type QuizCategory = 'basics' | 'communities' | (string & {});
 
 export interface QuizQuestion {
   id: string;
