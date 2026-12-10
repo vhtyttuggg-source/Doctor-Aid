@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { signOut, type User } from 'firebase/auth';
-import { collection, limit, onSnapshot, orderBy, query } from 'firebase/firestore';
 import { AlertTriangle, Check, LogOut, ShieldCheck, X } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth } from '../lib/firebase';
 import {
+  fetchAllAccessRequests,
   fetchCameraFeedback,
   reviewAccessRequest,
   type AccessRequestDoc,
@@ -27,32 +27,33 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const q = query(
-      collection(db, 'accessRequests'),
-      orderBy('createdAt', 'desc'),
-      limit(50),
-    );
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => d.data() as AccessRequestDoc);
-        setRequests(list);
-        setLoading(false);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'accessRequests');
-      },
-    );
-    return unsubscribe;
+  const loadRequests = useCallback(async () => {
+    try {
+      const list = await fetchAllAccessRequests();
+      setRequests(list);
+      setActionError(null);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to load access requests.');
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void loadRequests();
+    const timer = window.setInterval(() => {
+      void loadRequests();
+    }, 8000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [loadRequests]);
 
   useEffect(() => {
     let active = true;
     async function loadFeedback() {
       try {
-        const idToken = await adminUser.getIdToken();
-        const items = await fetchCameraFeedback(idToken);
+        const items = await fetchCameraFeedback();
         if (active) {
           setCameraFeedback(items);
         }
@@ -64,13 +65,16 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
     return () => {
       active = false;
     };
-  }, [adminUser]);
+  }, [adminUser.uid]);
 
   const handleDecision = async (requestId: string, decision: 'approved' | 'rejected') => {
     setBusyId(requestId);
     setActionError(null);
     try {
-      await reviewAccessRequest(requestId, adminUser.uid, decision);
+      const updated = await reviewAccessRequest(requestId, decision);
+      setRequests((prev) =>
+        prev.map((item) => (item.uid === requestId ? updated : item)),
+      );
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to update status.');
     } finally {

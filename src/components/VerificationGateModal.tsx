@@ -10,7 +10,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { auth, googleProvider } from '../firebase';
+import { auth, googleProvider } from '../lib/firebase';
 import {
   reportCameraBlockedFeedback,
   submitAccessRequest,
@@ -401,15 +401,13 @@ export function VerificationGateModal({
         return;
       }
 
-      const idToken = await currentUser.getIdToken(true);
+      await currentUser.getIdToken(true);
       const [photoUrl, recordingUrl] = await Promise.all([
-        uploadMedia(idToken, 'photo', uploadPhoto),
-        uploadMedia(idToken, 'recording', uploadRecording),
+        uploadMedia('photo', uploadPhoto),
+        uploadMedia('recording', uploadRecording),
       ]);
 
       await submitAccessRequest({
-        uid: currentUser.uid,
-        email: currentUser.email,
         name,
         info,
         photoUrl,

@@ -1,9 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { signOut, type User } from 'firebase/auth';
-import { doc, onSnapshot } from 'firebase/firestore';
 import { Clock, LogOut, ShieldAlert } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
-import type { AccessRequestDoc } from '../services/accessService';
+import { auth } from '../lib/firebase';
+import { fetchMyAccessRequest, type AccessRequestDoc } from '../services/accessService';
 import { AuthMedia } from './AuthMedia';
 import { BasicsCommunitiesQuiz } from './BasicsCommunitiesQuiz';
 import { VerificationGateModal } from './VerificationGateModal';
@@ -16,26 +15,36 @@ interface AccessStatusViewProps {
 export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps) {
   const [requestDoc, setRequestDoc] = useState<AccessRequestDoc | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [showResubmitModal, setShowResubmitModal] = useState(false);
 
+  const refreshStatus = useCallback(async () => {
+    try {
+      const nextDoc = await fetchMyAccessRequest();
+      setRequestDoc(nextDoc);
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to check verification status.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    const docPath = `accessRequests/${user.uid}`;
-    const unsubscribe = onSnapshot(
-      doc(db, 'accessRequests', user.uid),
-      (snap) => {
-        if (snap.exists()) {
-          setRequestDoc(snap.data() as AccessRequestDoc);
-        } else {
-          setRequestDoc(null);
-        }
-        setLoading(false);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, docPath);
-      },
-    );
-    return unsubscribe;
-  }, [user.uid]);
+    void refreshStatus();
+  }, [refreshStatus, user.uid]);
+
+  useEffect(() => {
+    if (!requestDoc || requestDoc.status !== 'pending') {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void refreshStatus();
+    }, 4000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [refreshStatus, requestDoc]);
 
   const handleSignOut = async () => {
     await signOut(auth);
@@ -53,13 +62,46 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
     );
   }
 
+  if (loadError && !requestDoc) {
+    return (
+      <main className="min-h-dvh w-full bg-neutral-50 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-neutral-200 rounded-2xl p-6 space-y-4 text-center">
+          <div className="text-4xl" aria-hidden="true">📕</div>
+          <p role="alert" className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5">
+            {loadError}
+          </p>
+          <div className="flex items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => void refreshStatus()}
+              className="px-4 py-2 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 transition-colors cursor-pointer"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-neutral-300 text-neutral-700 text-sm font-medium hover:bg-neutral-50 transition-colors cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
   if (!requestDoc || showResubmitModal) {
     return (
       <main className="min-h-dvh w-full bg-red-50/40 flex items-center justify-center p-6">
         <VerificationGateModal
           initialUser={{ uid: user.uid, email: user.email || '' }}
           onClose={() => setShowResubmitModal(false)}
-          onSubmitted={() => setShowResubmitModal(false)}
+          onSubmitted={() => {
+            setShowResubmitModal(false);
+            void refreshStatus();
+          }}
         />
       </main>
     );
@@ -81,6 +123,12 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
   return (
     <main className="min-h-dvh w-full bg-neutral-50 flex items-center justify-center p-6">
       <div className="max-w-lg w-full bg-white border border-neutral-200 rounded-2xl shadow-sm p-6 space-y-5">
+        {loadError && (
+          <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+            {loadError}
+          </p>
+        )}
+
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3">
             <span className="text-3xl" aria-hidden="true">📕</span>

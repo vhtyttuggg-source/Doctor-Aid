@@ -1,29 +1,26 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import 'dotenv/config';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
+import {
+  getAccessRequestByUid,
+  getOrCreateUser,
+  insertCameraFeedback,
+  listAccessRequests,
+  listRecentCameraFeedback,
+  updateAccessRequestStatus,
+  upsertAccessRequestForUser,
+} from './src/db/queries.ts';
+import { ID_PATTERN, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 
-const ADMIN_EMAIL = 'blankdweb@gmail.com';
 const PORT = Number(process.env.PORT) || 3000;
 const UPLOADS_DIR = path.resolve(process.cwd(), '.uploads');
 
-interface FirebaseConfig {
-  apiKey: string;
-}
-
-const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-const firebaseConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as FirebaseConfig;
-
-interface VerifiedUser {
-  uid: string;
-  email: string;
-  emailVerified: boolean;
-  isAdmin: boolean;
-}
-
-const ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 const FILENAME_PATTERN = /^(photo|recording)_[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|webm|mp4)$/;
+const PHOTO_URL_PATTERN = /^\/api\/media\/([a-zA-Z0-9_-]+)\/photo_[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/;
+const RECORDING_URL_PATTERN = /^\/api\/media\/([a-zA-Z0-9_-]+)\/recording_[a-zA-Z0-9_-]+\.(webm|mp4)$/;
 
 const PHOTO_MIME_EXT: Record<string, string> = {
   'image/jpeg': '.jpg',
@@ -46,48 +43,6 @@ const EXT_CONTENT_TYPE: Record<string, string> = {
   '.mp4': 'video/mp4',
 };
 
-async function verifyFirebaseBearerToken(authHeader: string | undefined): Promise<VerifiedUser | null> {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return null;
-  }
-  const idToken = authHeader.slice('Bearer '.length).trim();
-  if (!idToken || idToken.length > 8192) {
-    return null;
-  }
-
-  try {
-    const res = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-      },
-    );
-    if (!res.ok) {
-      return null;
-    }
-    const payload = (await res.json()) as {
-      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
-    };
-    const user = payload.users?.[0];
-    if (!user?.localId || !user.email || user.emailVerified !== true) {
-      return null;
-    }
-    if (!ID_PATTERN.test(user.localId)) {
-      return null;
-    }
-    return {
-      uid: user.localId,
-      email: user.email,
-      emailVerified: true,
-      isAdmin: user.email === ADMIN_EMAIL,
-    };
-  } catch {
-    return null;
-  }
-}
-
 function resolveUserFilePath(uid: string, filename: string): string | null {
   if (!ID_PATTERN.test(uid) || !FILENAME_PATTERN.test(filename)) {
     return null;
@@ -103,14 +58,156 @@ function resolveUserFilePath(uid: string, filename: string): string | null {
   return filePath;
 }
 
-const FEEDBACK_LOG_PATH = path.resolve(UPLOADS_DIR, 'camera-feedback.jsonl');
-
 async function startServer() {
   await fs.promises.mkdir(UPLOADS_DIR, { recursive: true });
 
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  app.get('/api/auth/session', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const user = req.user!;
+      await getOrCreateUser(user.uid, user.email);
+      res.json({
+        uid: user.uid,
+        email: user.email,
+        isAdmin: user.isAdmin,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to verify session';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/access-requests/me', requireAuth, async (req: AuthRequest, res: Response) => {
+    try {
+      const user = req.user!;
+      await getOrCreateUser(user.uid, user.email);
+      const record = await getAccessRequestByUid(user.uid);
+      res.json({ request: record });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to load access status';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post(
+    '/api/access-requests',
+    requireAuth,
+    express.json({ limit: '16kb' }),
+    async (req: AuthRequest, res: Response) => {
+      const user = req.user!;
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ error: 'Invalid access request payload' });
+        return;
+      }
+
+      const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : '';
+      const info = typeof body.info === 'string' ? body.info.trim().slice(0, 500) : '';
+      const photoUrl = typeof body.photoUrl === 'string' ? body.photoUrl.trim() : '';
+      const recordingUrl = typeof body.recordingUrl === 'string' ? body.recordingUrl.trim() : '';
+
+      if (!name || name.length > 100) {
+        res.status(400).json({ error: 'Name must be between 1 and 100 characters' });
+        return;
+      }
+      if (!info || info.length > 500) {
+        res.status(400).json({ error: 'Info must be between 1 and 500 characters' });
+        return;
+      }
+
+      const photoMatch = PHOTO_URL_PATTERN.exec(photoUrl);
+      if (!photoMatch || photoUrl.length > 300 || photoMatch[1] !== user.uid) {
+        res.status(400).json({ error: 'Invalid photoUrl for authenticated user' });
+        return;
+      }
+
+      const recordingMatch = RECORDING_URL_PATTERN.exec(recordingUrl);
+      if (!recordingMatch || recordingUrl.length > 300 || recordingMatch[1] !== user.uid) {
+        res.status(400).json({ error: 'Invalid recordingUrl for authenticated user' });
+        return;
+      }
+
+      try {
+        const result = await upsertAccessRequestForUser({
+          uid: user.uid,
+          email: user.email,
+          name,
+          info,
+          photoUrl,
+          recordingUrl,
+        });
+        res.status(result.created ? 201 : 200).json({ request: result.record });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to submit access request';
+        if (message.includes('cannot be overwritten')) {
+          res.status(409).json({ error: message });
+          return;
+        }
+        res.status(500).json({ error: message });
+      }
+    },
+  );
+
+  app.get('/api/admin/access-requests', requireAuth, async (req: AuthRequest, res: Response) => {
+    const user = req.user!;
+    if (!user.isAdmin) {
+      res.status(403).json({ error: 'Admin permission required' });
+      return;
+    }
+
+    try {
+      const requests = await listAccessRequests(50);
+      res.json({ requests });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to load access requests';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.patch(
+    '/api/admin/access-requests/:requestId',
+    requireAuth,
+    express.json({ limit: '4kb' }),
+    async (req: AuthRequest, res: Response) => {
+      const user = req.user!;
+      if (!user.isAdmin) {
+        res.status(403).json({ error: 'Admin permission required' });
+        return;
+      }
+
+      const requestId = String(req.params.requestId || '');
+      if (!ID_PATTERN.test(requestId)) {
+        res.status(400).json({ error: 'Invalid request ID' });
+        return;
+      }
+
+      const body = req.body as Record<string, unknown> | undefined;
+      const decision = body?.status;
+      if (decision !== 'approved' && decision !== 'rejected') {
+        res.status(400).json({ error: 'Decision must be approved or rejected' });
+        return;
+      }
+
+      try {
+        const updated = await updateAccessRequestStatus({
+          requestId,
+          adminUid: user.uid,
+          decision,
+        });
+        if (!updated) {
+          res.status(404).json({ error: 'Access request not found' });
+          return;
+        }
+        res.json({ request: updated });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to update access request';
+        res.status(500).json({ error: message });
+      }
+    },
+  );
 
   app.post(
     '/api/camera-feedback',
@@ -134,64 +231,46 @@ async function startServer() {
         return;
       }
 
-      const entry = {
-        id: crypto.randomUUID(),
-        errorName,
-        reason,
-        mediaDevicesAvailable,
-        note,
-        createdAt: new Date().toISOString(),
-      };
-
-      await fs.promises.appendFile(FEEDBACK_LOG_PATH, `${JSON.stringify(entry)}\n`, 'utf-8');
-      res.status(201).json({ ok: true, id: entry.id });
+      try {
+        const entry = await insertCameraFeedback({
+          errorName,
+          reason,
+          mediaDevicesAvailable,
+          note,
+        });
+        res.status(201).json({ ok: true, id: entry.id });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to save camera feedback';
+        res.status(500).json({ error: message });
+      }
     },
   );
 
-  app.get('/api/camera-feedback', async (req: Request, res: Response) => {
-    const verified = await verifyFirebaseBearerToken(req.headers.authorization);
-    if (!verified) {
-      res.status(401).json({ error: 'Authentication required' });
-      return;
-    }
-    if (!verified.isAdmin) {
+  app.get('/api/camera-feedback', requireAuth, async (req: AuthRequest, res: Response) => {
+    const user = req.user!;
+    if (!user.isAdmin) {
       res.status(403).json({ error: 'Admin permission required' });
       return;
     }
 
     try {
-      const raw = await fs.promises.readFile(FEEDBACK_LOG_PATH, 'utf-8');
-      const lines = raw
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const recent = lines
-        .slice(-30)
-        .reverse()
-        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const recent = await listRecentCameraFeedback(30);
       res.json({ feedback: recent });
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-        res.json({ feedback: [] });
-        return;
-      }
-      throw err;
+      const message = err instanceof Error ? err.message : 'Failed to load camera feedback';
+      res.status(500).json({ error: message });
     }
   });
 
   app.post(
     '/api/media/upload',
+    requireAuth,
     express.raw({
       type: ['image/jpeg', 'image/png', 'image/webp', 'video/webm', 'audio/webm', 'video/mp4'],
       limit: '15mb',
     }),
-    async (req: Request, res: Response) => {
-      const verified = await verifyFirebaseBearerToken(req.headers.authorization);
-      if (!verified) {
-        res.status(401).json({ error: 'Authentication required' });
-        return;
-      }
-
+    async (req: AuthRequest, res: Response) => {
+      const user = req.user!;
       const kind = req.query.kind;
       if (kind !== 'photo' && kind !== 'recording') {
         res.status(400).json({ error: 'Invalid media kind' });
@@ -211,7 +290,7 @@ async function startServer() {
       }
 
       const filename = `${kind}_${crypto.randomUUID().replace(/-/g, '')}${ext}`;
-      const filePath = resolveUserFilePath(verified.uid, filename);
+      const filePath = resolveUserFilePath(user.uid, filename);
       if (!filePath) {
         res.status(400).json({ error: 'Invalid path' });
         return;
@@ -221,21 +300,16 @@ async function startServer() {
       await fs.promises.writeFile(filePath, req.body);
 
       res.status(201).json({
-        url: `/api/media/${verified.uid}/${filename}`,
+        url: `/api/media/${user.uid}/${filename}`,
       });
     },
   );
 
-  app.get('/api/media/:uid/:filename', async (req: Request, res: Response) => {
-    const verified = await verifyFirebaseBearerToken(req.headers.authorization);
-    if (!verified) {
-      res.status(401).json({ error: 'Authentication required' });
-      return;
-    }
-
+  app.get('/api/media/:uid/:filename', requireAuth, async (req: AuthRequest, res: Response) => {
+    const user = req.user!;
     const uid = String(req.params.uid || '');
     const filename = String(req.params.filename || '');
-    if (verified.uid !== uid && !verified.isAdmin) {
+    if (user.uid !== uid && !user.isAdmin) {
       res.status(403).json({ error: 'Admin or owner permission required' });
       return;
     }

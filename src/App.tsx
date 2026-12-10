@@ -5,7 +5,8 @@
 
 import { useEffect, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth } from './firebase';
+import { auth } from './lib/firebase';
+import { fetchAuthSession } from './services/accessService';
 import { AccessStatusView } from './components/AccessStatusView';
 import { AdminDashboard } from './components/AdminDashboard';
 import { VerificationGateModal } from './components/VerificationGateModal';
@@ -21,6 +22,7 @@ import {
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
 
   const [pageColor, setPageColor] = useState<BookPageColor>('neutral');
   const [isCycling, setIsCycling] = useState(false);
@@ -30,10 +32,30 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
+      setIsAdmin(nextUser ? isAdminEmail(nextUser.email, nextUser.emailVerified) : false);
       setAuthReady(true);
     });
     return unsubscribe;
   }, []);
+
+  useEffect(() => {
+    if (!authReady || !user) {
+      return;
+    }
+    let active = true;
+    void fetchAuthSession()
+      .then((session) => {
+        if (active) {
+          setIsAdmin(session.isAdmin);
+        }
+      })
+      .catch(() => {
+        // Fallback to email check if session check fails temporarily
+      });
+    return () => {
+      active = false;
+    };
+  }, [authReady, user]);
 
   useEffect(() => {
     if (!isCycling || showSignInModal) {
@@ -71,7 +93,7 @@ export default function App() {
   };
 
   if (authReady && user) {
-    if (isAdminEmail(user.email, user.emailVerified)) {
+    if (isAdmin) {
       return <AdminDashboard adminUser={user} onResetToBook={resetToBook} />;
     }
     return <AccessStatusView user={user} onResetToBook={resetToBook} />;

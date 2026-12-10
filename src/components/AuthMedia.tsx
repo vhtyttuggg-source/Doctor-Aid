@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { auth } from '../firebase';
 import { fetchProtectedMediaObjectUrl } from '../services/accessService';
 
 interface AuthMediaProps {
@@ -20,12 +19,7 @@ export function AuthMedia({ kind, url, alt, className = '' }: AuthMediaProps) {
     async function load() {
       setError(null);
       try {
-        const user = auth.currentUser;
-        if (!user) {
-          throw new Error('Not signed in');
-        }
-        const idToken = await user.getIdToken();
-        const blobUrl = await fetchProtectedMediaObjectUrl(idToken, url);
+        const blobUrl = await fetchProtectedMediaObjectUrl(url);
         if (!active) {
           URL.revokeObjectURL(blobUrl);
           return;
