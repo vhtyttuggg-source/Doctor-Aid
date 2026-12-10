@@ -15,6 +15,7 @@ import {
   computeQuizSummary,
   getCategoryStudyGuide,
   getQuestionsForTopic,
+  getSelectableQuizTracks,
   isAnswerCorrect,
 } from './quizEngine';
 
@@ -109,4 +110,19 @@ test('getCategoryStudyGuide provides educational guidance for quiz topics', () =
   assert.ok(getCategoryStudyGuide('basics').length > 10);
   assert.ok(getCategoryStudyGuide('communities').length > 10);
   assert.ok(getCategoryStudyGuide('custom').length > 10);
+});
+
+test('getSelectableQuizTracks returns separate Basic and Community tracks without an All track', () => {
+  const tracks = getSelectableQuizTracks(BASICS_COMMUNITIES_QUESTIONS);
+  assert.equal(tracks.length, 2);
+  assert.deepEqual(
+    tracks.map((t) => t.id),
+    ['basics', 'communities'],
+  );
+  assert.equal(tracks[0].label, 'Basic Questions');
+  assert.equal(tracks[0].paperTitle, 'Basic Questions Paper');
+  assert.equal(tracks[0].questionCount, 5);
+  assert.equal(tracks[1].label, 'Community Questions');
+  assert.equal(tracks[1].paperTitle, 'Community Questions Paper');
+  assert.equal(tracks[1].questionCount, 5);
 });

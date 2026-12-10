@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
   Award,
   BookOpen,
   Camera,
   CheckCircle2,
   Clock,
+  FileText,
   HelpCircle,
   Loader2,
   LogOut,
@@ -39,9 +42,8 @@ import {
   computeQuizSummary,
   getCategoryStudyGuide,
   getQuestionsForTopic,
-  getQuizCategories,
+  getSelectableQuizTracks,
   isAnswerCorrect,
-  type QuizTopicFilter,
 } from '../utils/quizEngine';
 
 interface BasicsCommunitiesQuizProps {
@@ -59,7 +61,7 @@ interface StoredBestScore {
 }
 
 interface PersistedAttemptState {
-  topic: QuizTopicFilter;
+  topic: string;
   configUpdatedAt: string;
   startedAtMs: number;
   deadlineMs: number;
@@ -115,7 +117,7 @@ export function BasicsCommunitiesQuiz({
   const [loadingQuiz, setLoadingQuiz] = useState(true);
 
   const [hasStarted, setHasStarted] = useState(false);
-  const [topic, setTopic] = useState<QuizTopicFilter>('all');
+  const [topic, setTopic] = useState<string | null>(null);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [answers, setAnswers] = useState<Record<string, number>>({});
   const [showHint, setShowHint] = useState(false);
@@ -143,13 +145,18 @@ export function BasicsCommunitiesQuiz({
   const processingCommandsRef = useRef<Set<string>>(new Set());
   const attemptRestoredRef = useRef(false);
 
-  const categories = useMemo(
-    () => getQuizCategories(quizConfig.questions),
+  const tracks = useMemo(
+    () => getSelectableQuizTracks(quizConfig.questions),
     [quizConfig.questions],
   );
 
+  const selectedTrack = useMemo(
+    () => tracks.find((item) => item.id === topic) ?? null,
+    [tracks, topic],
+  );
+
   const questions = useMemo(
-    () => getQuestionsForTopic(quizConfig.questions, topic),
+    () => (topic ? getQuestionsForTopic(quizConfig.questions, topic) : []),
     [quizConfig.questions, topic],
   );
 
@@ -275,9 +282,12 @@ export function BasicsCommunitiesQuiz({
                 saved &&
                 saved.configUpdatedAt === loaded.updatedAt &&
                 !saved.isCompleted &&
-                saved.startedAtMs > 0
+                saved.startedAtMs > 0 &&
+                saved.topic &&
+                saved.topic !== 'all' &&
+                getQuestionsForTopic(loaded.questions, saved.topic).length > 0
               ) {
-                setTopic(saved.topic || 'all');
+                setTopic(saved.topic);
                 setAnswers(saved.answers || {});
                 setCurrentIndex(saved.currentIndex || 0);
                 setStartedAtMs(saved.startedAtMs);
@@ -366,8 +376,10 @@ export function BasicsCommunitiesQuiz({
   const persistAttemptState = useCallback(
     (patch: Partial<PersistedAttemptState>) => {
       if (!hasStarted && !patch.startedAtMs) return;
+      const activeTopic = patch.topic ?? topic;
+      if (!activeTopic) return;
       const next: PersistedAttemptState = {
-        topic,
+        topic: activeTopic,
         configUpdatedAt: quizConfig.updatedAt,
         startedAtMs,
         deadlineMs,
@@ -747,6 +759,7 @@ export function BasicsCommunitiesQuiz({
   ]);
 
   const handleStartQuiz = async () => {
+    if (!topic || questions.length === 0) return;
     const camOk = cameraReady ? true : await startQuizCamera();
     if (!camOk) return;
 
@@ -815,6 +828,7 @@ export function BasicsCommunitiesQuiz({
   };
 
   const handleRetake = () => {
+    if (!topic || questions.length === 0) return;
     const now = Date.now();
     const nextDeadline = computeDeadlineMs(now, quizConfig.timerSeconds);
     timeoutHandledRef.current = false;
@@ -840,6 +854,24 @@ export function BasicsCommunitiesQuiz({
       isCompleted: false,
       timedOut: false,
     });
+  };
+
+  const handleChooseAnotherPaper = () => {
+    timeoutHandledRef.current = false;
+    setHasStarted(false);
+    setIsCompleted(false);
+    setTimedOut(false);
+    setCurrentIndex(0);
+    setAnswers({});
+    setShowHint(false);
+    setReviewFilter('all');
+    setTopic(null);
+    setSecondsLeft(quizConfig.timerSeconds);
+    try {
+      localStorage.removeItem(getAttemptStorageKey(uid));
+    } catch {
+      // Ignore storage error
+    }
   };
 
   const isTimerLow =
@@ -902,109 +934,157 @@ export function BasicsCommunitiesQuiz({
           </div>
         ) : !hasStarted ? (
           <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div className="lg:col-span-7 bg-white border border-neutral-200 rounded-xl p-6 space-y-5">
-              <div className="space-y-1.5">
-                <p className="text-xs font-medium text-neutral-500">
-                  Interactive Learning Assessment · Camera Monitored
-                </p>
-                <h1 className="text-xl font-semibold text-neutral-900">{quizConfig.title}</h1>
-                <p className="text-sm text-neutral-600 leading-relaxed">
-                  {quizConfig.description ||
-                    'Answer each question thoughtfully. You will receive clear explanations after every response to reinforce core principles.'}
-                </p>
-              </div>
+            {!selectedTrack ? (
+              <div className="lg:col-span-7 bg-white border border-neutral-200 rounded-xl p-6 space-y-5">
+                <div className="space-y-1.5">
+                  <p className="text-xs font-medium text-neutral-500">
+                    Step 1 of 2 · Single-Topic Assessment
+                  </p>
+                  <h1 className="text-xl font-semibold text-neutral-900 text-balance">
+                    Choose Basic or Community Questions
+                  </h1>
+                  <p className="text-sm text-neutral-600 leading-relaxed">
+                    Select one topic below—either Basic Questions or Community Questions, not both. Once selected, your assessment paper will open to begin.
+                  </p>
+                </div>
 
-              <div className="grid grid-cols-3 border border-neutral-200 rounded-xl divide-x divide-neutral-200 bg-neutral-50">
-                <div className="p-3.5">
-                  <p className="text-xs text-neutral-500">Questions</p>
-                  <p className="text-lg font-semibold font-mono tabular-nums text-neutral-900 mt-0.5">
-                    {questions.length}
-                  </p>
-                </div>
-                <div className="p-3.5">
-                  <p className="text-xs text-neutral-500">Timer Law</p>
-                  <p className="text-lg font-semibold font-mono tabular-nums text-neutral-900 mt-0.5">
-                    {quizConfig.timerEnabled ? formatSecondsMMSS(quizConfig.timerSeconds) : 'Untimed'}
-                  </p>
-                </div>
-                <div className="p-3.5">
-                  <p className="text-xs text-neutral-500">Best Score</p>
-                  <p className="text-lg font-semibold font-mono tabular-nums text-neutral-900 mt-0.5">
-                    {stats ? `${stats.bestPercentage}%` : '—'}
-                  </p>
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <span className="block text-xs font-medium text-neutral-700">Select Study Topic</span>
-                <div
-                  className="flex flex-wrap items-center gap-1 p-1 bg-neutral-100 rounded-lg"
-                  role="tablist"
-                  aria-label="Select quiz topic"
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={topic === 'all'}
-                    onClick={() => setTopic('all')}
-                    className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      topic === 'all'
-                        ? 'bg-white text-neutral-900 shadow-xs'
-                        : 'text-neutral-600 hover:text-neutral-900'
-                    }`}
-                  >
-                    All Topics ({quizConfig.questions.length})
-                  </button>
-                  {categories.map((cat) => {
-                    const count = getQuestionsForTopic(quizConfig.questions, cat).length;
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  {tracks.map((track) => {
+                    const TrackIcon =
+                      track.id === 'communities'
+                        ? Users
+                        : track.id === 'basics'
+                          ? BookOpen
+                          : FileText;
                     return (
                       <button
-                        key={cat}
+                        key={track.id}
                         type="button"
-                        role="tab"
-                        aria-selected={topic === cat}
-                        onClick={() => setTopic(cat)}
-                        className={`px-3 py-1.5 rounded-md text-xs font-medium capitalize transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          topic === cat
-                            ? 'bg-white text-neutral-900 shadow-xs'
-                            : 'text-neutral-600 hover:text-neutral-900'
-                        }`}
+                        onClick={() => setTopic(track.id)}
+                        className="group text-left rounded-xl border border-neutral-200 bg-white hover:border-neutral-900 hover:bg-neutral-50 p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer"
                       >
-                        {cat} ({count})
+                        <div className="space-y-2.5">
+                          <div className="w-10 h-10 rounded-lg border border-neutral-200 bg-neutral-50 flex items-center justify-center text-neutral-800 group-hover:border-neutral-300">
+                            <TrackIcon className="w-5 h-5 text-red-600" />
+                          </div>
+                          <div className="space-y-1">
+                            <h2 className="text-base font-semibold text-neutral-900">
+                              {track.label}
+                            </h2>
+                            <p className="text-xs text-neutral-500 font-mono tabular-nums">
+                              {track.questionCount} questions ·{' '}
+                              {quizConfig.timerEnabled
+                                ? formatSecondsMMSS(quizConfig.timerSeconds)
+                                : 'Untimed'}
+                            </p>
+                          </div>
+                          <p className="text-xs text-neutral-600 leading-relaxed">
+                            {track.description}
+                          </p>
+                        </div>
+
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-neutral-900 whitespace-nowrap shrink-0">
+                          Open Paper
+                          <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
+                        </span>
                       </button>
                     );
                   })}
                 </div>
               </div>
+            ) : (
+              <div className="lg:col-span-7 bg-white border border-neutral-200 rounded-xl overflow-hidden">
+                <div className="px-6 py-3.5 bg-neutral-50 border-b border-neutral-200 flex items-center justify-between gap-4">
+                  <button
+                    type="button"
+                    onClick={() => setTopic(null)}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-700 hover:text-neutral-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Choose Another Topic
+                  </button>
+                  <span className="text-xs text-neutral-500 whitespace-nowrap truncate">
+                    Assessment Paper · {selectedTrack.label}
+                  </span>
+                </div>
 
-              {quizConfig.timerEnabled && (
-                <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-3.5 flex items-start gap-2.5 text-xs text-neutral-700">
-                  <Clock className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                  <div className="space-y-0.5">
-                    <p className="font-semibold text-neutral-900">Strict Timer Enforcement</p>
-                    <p>
-                      {quizConfig.timerMode === 'per_question'
-                        ? `Each question allows ${formatSecondsMMSS(quizConfig.timerSeconds)}. Unanswered questions lock and advance automatically at 00:00.`
-                        : `Once started, the ${formatSecondsMMSS(quizConfig.timerSeconds)} clock runs continuously—including across page refreshes—and auto-submits at 00:00.`}
+                <div className="p-6 space-y-5">
+                  <div className="space-y-1.5">
+                    <p className="text-xs font-medium text-neutral-500">
+                      Step 2 of 2 · Ready to Begin
+                    </p>
+                    <h1 className="text-2xl font-semibold text-neutral-900 text-balance">
+                      {selectedTrack.paperTitle}
+                    </h1>
+                    <p className="text-sm text-neutral-600 leading-relaxed">
+                      {selectedTrack.description}
                     </p>
                   </div>
-                </div>
-              )}
 
-              <button
-                type="button"
-                onClick={() => void handleStartQuiz()}
-                disabled={cameraStarting || questions.length === 0}
-                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 transition-colors cursor-pointer"
-              >
-                {cameraStarting ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Play className="w-4 h-4" />
-                )}
-                {cameraReady ? 'Start Quiz Assessment' : 'Allow Camera & Start Quiz'}
-              </button>
-            </div>
+                  <div className="grid grid-cols-3 border border-neutral-200 rounded-xl divide-x divide-neutral-200 bg-neutral-50">
+                    <div className="p-3.5">
+                      <p className="text-xs text-neutral-500">Questions</p>
+                      <p className="text-lg font-semibold font-mono tabular-nums text-neutral-900 mt-0.5">
+                        {questions.length}
+                      </p>
+                    </div>
+                    <div className="p-3.5">
+                      <p className="text-xs text-neutral-500">Timer Law</p>
+                      <p className="text-lg font-semibold font-mono tabular-nums text-neutral-900 mt-0.5">
+                        {quizConfig.timerEnabled ? formatSecondsMMSS(quizConfig.timerSeconds) : 'Untimed'}
+                      </p>
+                    </div>
+                    <div className="p-3.5">
+                      <p className="text-xs text-neutral-500">Best Score</p>
+                      <p className="text-lg font-semibold font-mono tabular-nums text-neutral-900 mt-0.5">
+                        {stats ? `${stats.bestPercentage}%` : '—'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="border-t border-neutral-200 pt-4 space-y-3">
+                    <h2 className="text-xs font-semibold text-neutral-900">
+                      Paper Instructions &amp; Study Focus
+                    </h2>
+                    <p className="text-xs text-neutral-700 leading-relaxed">
+                      {getCategoryStudyGuide(selectedTrack.id)}
+                    </p>
+                    <ol className="space-y-1.5 text-xs text-neutral-600">
+                      <li>
+                        <span className="font-mono font-semibold text-neutral-800 mr-2">01.</span>
+                        This paper tests {selectedTrack.label.toLowerCase()} only ({questions.length} questions).
+                      </li>
+                      <li>
+                        <span className="font-mono font-semibold text-neutral-800 mr-2">02.</span>
+                        {quizConfig.timerEnabled
+                          ? quizConfig.timerMode === 'per_question'
+                            ? `Each question allows ${formatSecondsMMSS(quizConfig.timerSeconds)} and advances automatically at 00:00.`
+                            : `Once started, the ${formatSecondsMMSS(quizConfig.timerSeconds)} countdown runs continuously across refreshes and auto-submits at 00:00.`
+                          : 'Take your time reviewing each concept explanation after selecting your answer.'}
+                      </li>
+                      <li>
+                        <span className="font-mono font-semibold text-neutral-800 mr-2">03.</span>
+                        Keep your camera enabled while taking this paper.
+                      </li>
+                    </ol>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleStartQuiz()}
+                    disabled={cameraStarting || questions.length === 0}
+                    className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {cameraStarting ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Play className="w-4 h-4" />
+                    )}
+                    {cameraReady ? `Start ${selectedTrack.label} Quiz` : 'Allow Camera & Start Quiz'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             <aside className="lg:col-span-5 bg-white border border-neutral-200 rounded-xl p-5 space-y-4">
               <div className="flex items-center justify-between gap-2">
@@ -1072,13 +1152,13 @@ export function BasicsCommunitiesQuiz({
             >
               <div className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-500">
-                  <span className="inline-flex items-center gap-1.5 font-medium text-neutral-700 capitalize">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-neutral-700">
                     {currentQuestion.category === 'communities' ? (
                       <Users className="w-3.5 h-3.5 text-red-600" />
                     ) : (
                       <BookOpen className="w-3.5 h-3.5 text-red-600" />
                     )}
-                    {currentQuestion.category}
+                    {selectedTrack?.paperTitle ?? currentQuestion.category}
                   </span>
                   <span className="font-mono tabular-nums">
                     Question {currentIndex + 1} of {questions.length}
@@ -1235,8 +1315,8 @@ export function BasicsCommunitiesQuiz({
                   <span className="font-medium text-emerald-700 flex items-center gap-1">
                     {isAdminRecordingClip ? (
                       <>
-                        <span className="w-2 h-2 rounded-full bg-red-600 animate-pulse" />
-                        Recording Clip
+                        <Video className="w-3.5 h-3.5 text-red-600" />
+                        <span className="text-red-700">Recording Clip</span>
                       </>
                     ) : cameraReady ? (
                       <>
@@ -1331,14 +1411,24 @@ export function BasicsCommunitiesQuiz({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={handleRetake}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-neutral-900 text-white text-xs font-medium hover:bg-neutral-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                Retake Quiz
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleChooseAnotherPaper}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-neutral-200 bg-white text-neutral-800 text-xs font-medium hover:bg-neutral-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Switch Paper
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRetake}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-neutral-900 text-white text-xs font-medium hover:bg-neutral-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Retake Paper
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">

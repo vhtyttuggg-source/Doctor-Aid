@@ -96,3 +96,58 @@ export function getCategoryStudyGuide(category: string): string {
   }
   return 'Read each scenario carefully, weigh practical impact, and apply core principles.';
 }
+
+export interface QuizTrackOption {
+  id: string;
+  label: string;
+  paperTitle: string;
+  description: string;
+  questionCount: number;
+}
+
+function toTitleCase(input: string): string {
+  return input
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(' ');
+}
+
+export function getSelectableQuizTracks(questions: QuizQuestion[]): QuizTrackOption[] {
+  const categories = getQuizCategories(questions).sort((a, b) => {
+    const order = (cat: string) => (cat === 'basics' ? 0 : cat === 'communities' ? 1 : 2);
+    return order(a) - order(b);
+  });
+
+  return categories.map((cat) => {
+    const count = getQuestionsForTopic(questions, cat).length;
+    if (cat === 'basics') {
+      return {
+        id: 'basics',
+        label: 'Basic Questions',
+        paperTitle: 'Basic Questions Paper',
+        description:
+          'Core workspace guidelines, clear communication, confidentiality, and active listening.',
+        questionCount: count,
+      };
+    }
+    if (cat === 'communities') {
+      return {
+        id: 'communities',
+        label: 'Community Questions',
+        paperTitle: 'Community Questions Paper',
+        description:
+          'Welcoming new members, constructive disagreement, shared norms, and peer feedback.',
+        questionCount: count,
+      };
+    }
+    const title = toTitleCase(cat);
+    return {
+      id: cat,
+      label: `${title} Questions`,
+      paperTitle: `${title} Questions Paper`,
+      description: getCategoryStudyGuide(cat),
+      questionCount: count,
+    };
+  });
+}
