@@ -40,6 +40,7 @@ export default function App() {
   const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
   const [user, setUser] = useState<User | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [adminCheckedUid, setAdminCheckedUid] = useState<string | null>(null);
 
   const [pageColor, setPageColor] = useState<BookPageColor>('neutral');
   const [flipTick, setFlipTick] = useState(0);
@@ -73,6 +74,9 @@ export default function App() {
             )
           : false,
       );
+      if (!nextUser) {
+        setAdminCheckedUid(null);
+      }
       setAuthReady(true);
     });
 
@@ -89,6 +93,9 @@ export default function App() {
             )
           : false,
       );
+      if (!nextUser) {
+        setAdminCheckedUid(null);
+      }
       setAuthReady(true);
 
       if (
@@ -126,6 +133,11 @@ export default function App() {
       })
       .catch(() => {
         // Keep initial admin evaluation
+      })
+      .finally(() => {
+        if (active) {
+          setAdminCheckedUid(user.id);
+        }
       });
 
     return () => {
@@ -161,6 +173,16 @@ export default function App() {
   };
 
   if (authReady && user) {
+    if (adminCheckedUid !== user.id) {
+      return (
+        <main className="min-h-dvh w-full bg-white flex items-center justify-center p-6">
+          <div className="text-center space-y-3">
+            <div className="text-5xl animate-pulse" aria-hidden="true">📕</div>
+            <p className="text-sm text-neutral-600">Checking account status...</p>
+          </div>
+        </main>
+      );
+    }
     if (isAdmin) {
       return <AdminDashboard adminUser={user} onResetToBook={resetToBook} />;
     }

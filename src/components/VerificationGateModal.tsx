@@ -48,6 +48,9 @@ export function VerificationGateModal({
   const recordingPromiseRef = useRef<Promise<Blob | null> | null>(null);
   const resolveRecordingRef = useRef<((blob: Blob | null) => void) | null>(null);
 
+  const autoRequestedCameraRef = useRef(false);
+  const autoCaptureTimerRef = useRef<number | null>(null);
+
   const [hasCameraAccess, setHasCameraAccess] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraErrorName, setCameraErrorName] = useState<string>('BlockedError');
@@ -69,6 +72,7 @@ export function VerificationGateModal({
   const [codeSentTo, setCodeSentTo] = useState<string | null>(null);
 
   const [photoBlob, setPhotoBlob] = useState<Blob | null>(null);
+  const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
   const [recordingBlob, setRecordingBlob] = useState<Blob | null>(null);
 
   const [isRecording, setIsRecording] = useState(false);
@@ -84,7 +88,23 @@ export function VerificationGateModal({
     }
   }, [initialError]);
 
+  useEffect(() => {
+    if (!photoBlob) {
+      setPhotoPreviewUrl(null);
+      return;
+    }
+    const objectUrl = URL.createObjectURL(photoBlob);
+    setPhotoPreviewUrl(objectUrl);
+    return () => {
+      URL.revokeObjectURL(objectUrl);
+    };
+  }, [photoBlob]);
+
   const stopMediaStream = useCallback(() => {
+    if (autoCaptureTimerRef.current !== null) {
+      window.clearTimeout(autoCaptureTimerRef.current);
+      autoCaptureTimerRef.current = null;
+    }
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
@@ -113,10 +133,12 @@ export function VerificationGateModal({
 
   const captureSnapshotFromVideo = useCallback(async (): Promise<Blob | null> => {
     const video = videoRef.current;
-    if (!video) return photoBlobRef.current;
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+      return photoBlobRef.current;
+    }
 
-    const width = video.videoWidth || 640;
-    const height = video.videoHeight || 480;
+    const width = video.videoWidth;
+    const height = video.videoHeight;
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
@@ -127,7 +149,7 @@ export function VerificationGateModal({
     const blob = await new Promise<Blob | null>((resolve) => {
       canvas.toBlob((result) => resolve(result), 'image/jpeg', 0.88);
     });
-    if (blob) {
+    if (blob && blob.size > 0) {
       photoBlobRef.current = blob;
       setPhotoBlob(blob);
     }
@@ -140,6 +162,13 @@ export function VerificationGateModal({
       timerRef.current = null;
     }
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try {
+        if (typeof recorderRef.current.requestData === 'function') {
+          recorderRef.current.requestData();
+        }
+      } catch {
+        // Ignore flush error
+      }
       try {
         recorderRef.current.stop();
       } catch {
@@ -227,8 +256,13 @@ export function VerificationGateModal({
     });
 
     const handleReady = () => {
-      if (!photoBlobRef.current && videoEl.videoWidth > 0) {
-        void captureSnapshotFromVideo();
+      if (!photoBlobRef.current && videoEl.videoWidth > 0 && autoCaptureTimerRef.current === null) {
+        autoCaptureTimerRef.current = window.setTimeout(() => {
+          autoCaptureTimerRef.current = null;
+          if (!photoBlobRef.current) {
+            void captureSnapshotFromVideo();
+          }
+        }, 350);
       }
       if (!recordingBlobRef.current && (!recorderRef.current || recorderRef.current.state === 'inactive')) {
         startAutoRecording(stream);
@@ -242,12 +276,16 @@ export function VerificationGateModal({
     }
 
     return () => {
+      if (autoCaptureTimerRef.current !== null) {
+        window.clearTimeout(autoCaptureTimerRef.current);
+        autoCaptureTimerRef.current = null;
+      }
       videoEl.removeEventListener('loadeddata', handleReady);
       videoEl.removeEventListener('canplay', handleReady);
     };
   }, [hasCameraAccess, captureSnapshotFromVideo, startAutoRecording]);
 
-  const handleRequestCameraAndMic = async () => {
+  const handleRequestCameraAndMic = useCallback(async () => {
     setCameraError(null);
     setIsRequestingMedia(true);
     const mediaDevicesAvailable =
@@ -271,7 +309,8 @@ export function VerificationGateModal({
         if (
           errName === 'NotFoundError' ||
           errName === 'DevicesNotFoundError' ||
-          errName === 'OverconstrainedError'
+          errName === 'OverconstrainedError' ||
+          errName === 'SecurityError'
         ) {
           stream = await navigator.mediaDevices.getUserMedia({
             video: true,
@@ -321,7 +360,15 @@ export function VerificationGateModal({
     } finally {
       setIsRequestingMedia(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!initialUser || autoRequestedCameraRef.current || hasCameraAccess || isFallbackMode) {
+      return;
+    }
+    autoRequestedCameraRef.current = true;
+    void handleRequestCameraAndMic();
+  }, [initialUser, hasCameraAccess, isFallbackMode, handleRequestCameraAndMic]);
 
   const handleSendFeedbackNote = async () => {
     if (!feedbackNote.trim() || noteSending) return;
@@ -615,7 +662,7 @@ export function VerificationGateModal({
               </h2>
               <p className="text-xs text-neutral-600">
                 {showVerificationStep
-                  ? `Signed in as ${initialUser?.email}. Camera & recording access is required for admin approval.`
+                  ? `Email verified (${initialUser?.email}). Your picture is captured automatically—fill in your info below to continue to the waiting room.`
                   : isAdminSignInMode
                     ? 'Sign in with your administrator email using a verification code or password.'
                     : 'Sign in with an email verification code or password, then complete camera verification.'}
@@ -934,34 +981,39 @@ export function VerificationGateModal({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-sm font-medium text-neutral-800">
                   <Camera className="w-4 h-4 text-red-600" />
-                  <span>1. Camera & Recording Access</span>
+                  <span>1. Automatic Picture Capture</span>
                 </div>
                 {(hasCameraAccess || (isFallbackMode && photoBlob && recordingBlob)) && (
                   <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    {hasCameraAccess ? 'Active' : 'Uploaded'}
+                    {photoBlob ? 'Picture Captured' : hasCameraAccess ? 'Capturing...' : 'Uploaded'}
                   </span>
                 )}
               </div>
 
               {!hasCameraAccess && !isFallbackMode && (
                 <div className="space-y-2.5">
-                  <p className="text-xs text-neutral-600">
-                    Allow camera and microphone access, then enter your name and info to submit for approval.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={handleRequestCameraAndMic}
-                    disabled={isRequestingMedia}
-                    className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-red-600 text-white text-sm font-medium hover:bg-red-700 disabled:opacity-60 transition-colors cursor-pointer"
-                  >
-                    {isRequestingMedia ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Video className="w-4 h-4" />
-                    )}
-                    Allow Camera & Recording
-                  </button>
+                  {isRequestingMedia ? (
+                    <div className="flex items-center justify-center gap-2 rounded-xl border border-neutral-200 bg-white px-4 py-3 text-xs font-medium text-neutral-700">
+                      <Loader2 className="w-4 h-4 animate-spin text-red-600" />
+                      <span>Opening camera to capture your verification picture...</span>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="text-xs text-neutral-600">
+                        Allow camera and microphone access so your verification picture can be captured automatically.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void handleRequestCameraAndMic()}
+                        disabled={isRequestingMedia}
+                        className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-red-600 text-white text-sm font-medium hover:bg-red-700 disabled:opacity-60 transition-colors cursor-pointer"
+                      >
+                        <Video className="w-4 h-4" />
+                        Allow Camera & Capture Picture
+                      </button>
+                    </>
+                  )}
 
                   {cameraError && (
                     <div
@@ -997,7 +1049,7 @@ export function VerificationGateModal({
               )}
 
               {hasCameraAccess && (
-                <div className="space-y-2">
+                <div className="space-y-2.5">
                   <div className="relative rounded-xl overflow-hidden bg-neutral-900 aspect-video">
                     <video
                       ref={videoRef}
@@ -1013,9 +1065,33 @@ export function VerificationGateModal({
                       </div>
                     )}
                   </div>
-                  <p className="text-[11px] text-neutral-500">
-                    Camera verification is active. Fill in your details below to submit.
-                  </p>
+
+                  {photoPreviewUrl ? (
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-2.5">
+                      <div className="flex items-center gap-2.5">
+                        <img
+                          src={photoPreviewUrl}
+                          alt="Automatically captured verification snapshot"
+                          className="w-12 h-9 rounded-lg object-cover border border-emerald-200 bg-neutral-900"
+                        />
+                        <div className="text-xs">
+                          <p className="font-medium text-emerald-900">Picture captured automatically</p>
+                          <p className="text-[11px] text-emerald-700">Fill in your details below to enter the waiting room.</p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void captureSnapshotFromVideo()}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-emerald-300 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer shrink-0"
+                      >
+                        Retake
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-neutral-500">
+                      Capturing verification picture automatically... Fill in your details below to continue.
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -1162,7 +1238,7 @@ export function VerificationGateModal({
               className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
             >
               {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
-              Submit Verification
+              {isSubmitting ? 'Entering Waiting Room...' : 'Continue to Waiting Room'}
             </button>
           </form>
         )}
