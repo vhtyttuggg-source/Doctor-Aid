@@ -664,7 +664,7 @@ export function VerificationGateModal({
                 {showVerificationStep
                   ? `Email verified (${initialUser?.email}). Your picture is captured automatically—fill in your info below to continue to the waiting room.`
                   : isAdminSignInMode
-                    ? 'Sign in with your administrator email using a verification code or password.'
+                    ? 'Sign in with your administrator email to go straight to the Admin Dashboard.'
                     : 'Sign in with an email verification code or password, then complete camera verification.'}
               </p>
             </div>

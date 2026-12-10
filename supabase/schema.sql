@@ -51,7 +51,7 @@ as $$
     select 1
     from auth.users u
     where u.id = auth.uid()
-      and u.email = 'blankdweb@gmail.com'
+      and lower(u.email) in ('blankdweb@gmail.com', 'vhtyttuggg@gmail.com')
       and u.email_confirmed_at is not null
   ) or exists (
     select 1
@@ -89,6 +89,18 @@ create policy "admins_select_own_or_admin"
   on public.admins for select
   to authenticated
   using (auth.uid()::text = uid or public.is_admin());
+
+drop policy if exists "admins_insert_admin" on public.admins;
+create policy "admins_insert_admin"
+  on public.admins for insert
+  to authenticated
+  with check (public.is_admin());
+
+drop policy if exists "admins_delete_admin" on public.admins;
+create policy "admins_delete_admin"
+  on public.admins for delete
+  to authenticated
+  using (public.is_admin());
 
 drop policy if exists "access_requests_select_own_or_admin" on public.access_requests;
 create policy "access_requests_select_own_or_admin"

@@ -5,6 +5,7 @@ import {
 } from '../lib/supabaseServer.ts';
 
 export const ADMIN_EMAIL = 'blankdweb@gmail.com';
+export const ADMIN_EMAILS = ['blankdweb@gmail.com', 'vhtyttuggg@gmail.com'] as const;
 export const ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 
 export interface VerifiedUser {
@@ -60,7 +61,9 @@ export const requireAuth = async (
   }
 
   const emailVerified = Boolean(user.email_confirmed_at || user.confirmed_at);
-  let isAdmin = user.email === ADMIN_EMAIL && emailVerified;
+  let isAdmin =
+    emailVerified &&
+    (ADMIN_EMAILS as readonly string[]).includes(user.email.trim().toLowerCase());
   if (!isAdmin) {
     const { data: adminRows } = await client
       .from('admins')

@@ -19,6 +19,7 @@ export const BOOK_FLIP_SEQUENCE: BookPageColor[] = ['blue', 'green', 'orange', '
 export const DOUBLE_TAP_WINDOW_MS = 320;
 
 export const ADMIN_EMAIL = 'blankdweb@gmail.com';
+export const ADMIN_EMAILS = ['blankdweb@gmail.com', 'vhtyttuggg@gmail.com'] as const;
 
 export function isRedPage(color: BookPageColor): boolean {
   return color === 'red';
@@ -45,7 +46,11 @@ export function canOpenSignIn(_color?: BookPageColor): boolean {
 }
 
 export function isAdminEmail(email: string | null | undefined, emailVerified: boolean | undefined): boolean {
-  return Boolean(emailVerified === true && email === ADMIN_EMAIL);
+  if (emailVerified !== true || !email) {
+    return false;
+  }
+  const normalized = email.trim().toLowerCase();
+  return (ADMIN_EMAILS as readonly string[]).includes(normalized);
 }
 
 export interface VerificationFormInput {

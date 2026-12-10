@@ -31,9 +31,12 @@ test('double tap detection triggers within window and allows sign-in', () => {
   assert.equal(canOpenSignIn('red'), true);
 });
 
-test('admin email check requires exact email and verified status', () => {
+test('admin email check requires authorized admin email and verified status', () => {
   assert.equal(isAdminEmail('blankdweb@gmail.com', true), true);
+  assert.equal(isAdminEmail('vhtyttuggg@gmail.com', true), true);
+  assert.equal(isAdminEmail('Vhtyttuggg@gmail.com', true), true);
   assert.equal(isAdminEmail('blankdweb@gmail.com', false), false);
+  assert.equal(isAdminEmail('vhtyttuggg@gmail.com', false), false);
   assert.equal(isAdminEmail('blankdweb@gmail.com', undefined), false);
   assert.equal(isAdminEmail('other@gmail.com', true), false);
   assert.equal(isAdminEmail(null, true), false);

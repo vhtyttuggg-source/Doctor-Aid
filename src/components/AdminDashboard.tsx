@@ -36,7 +36,7 @@ import {
   type CameraFeedbackEntry,
   type UserDirectoryEntry,
 } from '../services/accessService';
-import { ADMIN_EMAIL } from '../utils/bookGate';
+import { isAdminEmail } from '../utils/bookGate';
 import { DEFAULT_QUIZ_CONFIG, formatSecondsMMSS, type QuizConfig } from '../utils/quizConfig';
 import { AuthMedia } from './AuthMedia';
 import { PicturesPanel, SoundsPanel } from './admin/MediaManagerPanels';
@@ -264,7 +264,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
         name: req?.name || '',
         createdAt: u.createdAt,
         request: req,
-        isAdmin: u.email === ADMIN_EMAIL || adminUidSet.has(u.uid),
+        isAdmin: isAdminEmail(u.email, true) || adminUidSet.has(u.uid),
       });
     }
 
@@ -276,7 +276,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
           name: req.name,
           createdAt: req.createdAt ?? null,
           request: req,
-          isAdmin: req.email === ADMIN_EMAIL || adminUidSet.has(req.uid),
+          isAdmin: isAdminEmail(req.email, true) || adminUidSet.has(req.uid),
         });
       }
     }

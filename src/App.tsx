@@ -173,6 +173,9 @@ export default function App() {
   };
 
   if (authReady && user) {
+    if (isAdmin) {
+      return <AdminDashboard adminUser={user} onResetToBook={resetToBook} />;
+    }
     if (adminCheckedUid !== user.id) {
       return (
         <main className="min-h-dvh w-full bg-white flex items-center justify-center p-6">
@@ -182,9 +185,6 @@ export default function App() {
           </div>
         </main>
       );
-    }
-    if (isAdmin) {
-      return <AdminDashboard adminUser={user} onResetToBook={resetToBook} />;
     }
     return <AccessStatusView user={user} onResetToBook={resetToBook} />;
   }
