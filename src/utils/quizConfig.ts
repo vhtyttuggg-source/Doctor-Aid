@@ -353,3 +353,68 @@ export function parseQuizImportText(
 
   return { valid: true, error: null, partial: { questions: check.config.questions } };
 }
+
+export function parseCategoryQuizImportText(
+  content: string,
+  targetCategory: 'basics' | 'communities',
+  filename = 'questions.json',
+): {
+  valid: boolean;
+  error: string | null;
+  questions?: QuizQuestion[];
+} {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    return { valid: false, error: 'Uploaded file is empty.' };
+  }
+
+  const isCsv =
+    filename.toLowerCase().endsWith('.csv') ||
+    (!trimmed.startsWith('{') && !trimmed.startsWith('['));
+
+  let normalizedContent = trimmed;
+  if (isCsv) {
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) {
+      return { valid: false, error: 'CSV file contains no rows.' };
+    }
+    const headerCols = splitCsvLine(lines[0]).map((c) => c.toLowerCase());
+    const hasCategoryCol = headerCols[0] === 'category';
+    const looksLikePromptHeader =
+      headerCols[0] === 'prompt' || headerCols[0] === 'question';
+
+    if (looksLikePromptHeader && !hasCategoryCol) {
+      normalizedContent = lines
+        .map((line, idx) => (idx === 0 ? `category,${line}` : `${targetCategory},${line}`))
+        .join('\n');
+    } else if (!looksLikePromptHeader && !hasCategoryCol) {
+      // Headerless CSV: check whether first column is already a category ('basics'/'communities')
+      const firstToken = (headerCols[0] || '').trim();
+      if (firstToken !== 'basics' && firstToken !== 'communities') {
+        normalizedContent = lines.map((line) => `${targetCategory},${line}`).join('\n');
+      }
+    }
+  }
+
+  const parsed = parseQuizImportText(normalizedContent, filename);
+  if (!parsed.valid || !parsed.partial) {
+    return { valid: false, error: parsed.error || 'Invalid quiz questions file.' };
+  }
+
+  const batchPrefix = `${targetCategory}-${Date.now().toString(36)}`;
+  const scopedQuestions: QuizQuestion[] = parsed.partial.questions.map((q, index) => ({
+    ...q,
+    id: `${batchPrefix}-${index + 1}`,
+    category: targetCategory,
+  }));
+
+  return {
+    valid: true,
+    error: null,
+    questions: scopedQuestions,
+  };
+}
+

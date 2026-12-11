@@ -8,6 +8,7 @@ import {
   formatSecondsMMSS,
   isAllowedSoundUrl,
   isDeadlineExpired,
+  parseCategoryQuizImportText,
   parseQuizImportText,
   validateAndNormalizeQuizConfig,
 } from './quizConfig';
@@ -125,4 +126,32 @@ test('getSelectableQuizTracks returns separate Basic and Community tracks withou
   assert.equal(tracks[1].label, 'Community Questions');
   assert.equal(tracks[1].paperTitle, 'Community Questions Paper');
   assert.equal(tracks[1].questionCount, 5);
+});
+
+test('parseCategoryQuizImportText scopes imported CSV and JSON questions to target category', () => {
+  const basicsCsvWithoutCatCol = [
+    'prompt,option1,option2,option3,option4,correctIndex,explanation',
+    '"What keeps channels orderly?","Ignore rules","Read guidelines first","Spam links","Guess norms",1,"Always read guidelines first."',
+  ].join('\n');
+
+  const basicsResult = parseCategoryQuizImportText(basicsCsvWithoutCatCol, 'basics', 'basics.csv');
+  assert.equal(basicsResult.valid, true);
+  assert.equal(basicsResult.questions?.length, 1);
+  assert.equal(basicsResult.questions?.[0].category, 'basics');
+  assert.equal(basicsResult.questions?.[0].correctIndex, 1);
+
+  const communityJson = JSON.stringify([
+    {
+      category: 'basics',
+      prompt: 'How should peers resolve disagreements?',
+      options: ['Respectful dialogue', 'Personal attacks'],
+      correctIndex: 0,
+      explanation: 'Address ideas respectfully.',
+    },
+  ]);
+
+  const communityResult = parseCategoryQuizImportText(communityJson, 'communities', 'community.json');
+  assert.equal(communityResult.valid, true);
+  assert.equal(communityResult.questions?.length, 1);
+  assert.equal(communityResult.questions?.[0].category, 'communities');
 });

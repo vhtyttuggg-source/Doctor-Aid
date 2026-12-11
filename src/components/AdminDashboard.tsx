@@ -227,7 +227,11 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
     }
   };
 
-  const handleTriggerQuizCapture = async (targetUid: string, commandType: 'photo' | 'video') => {
+  const handleTriggerQuizCapture = async (
+    targetUid: string,
+    commandType: 'photo' | 'video',
+    durationSeconds = 5,
+  ) => {
     setBusyActionId(`capture:${commandType}:${targetUid}`);
     setActionError(null);
     try {
@@ -235,7 +239,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
         targetUid,
         requestedBy: adminUser.id,
         commandType,
-        durationSeconds: 5,
+        durationSeconds,
       });
       setCaptureCommands((prev) => [created, ...prev]);
     } finally {
@@ -509,9 +513,10 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
             <p className="font-semibold text-neutral-900">Active Quiz Status</p>
             <p className="text-neutral-600 truncate">{quizConfig.title}</p>
             <div className="pt-2 border-t border-neutral-100 flex items-center justify-between text-neutral-500">
-              <span>Questions</span>
+              <span>Basic / Community</span>
               <span className="font-mono tabular-nums font-semibold text-neutral-900">
-                {quizConfig.questions.length}
+                {quizConfig.questions.filter((q) => q.category === 'basics').length} /{' '}
+                {quizConfig.questions.filter((q) => q.category === 'communities').length}
               </span>
             </div>
             <div className="flex items-center justify-between text-neutral-500">
@@ -763,6 +768,8 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
             <LiveQuizMonitorPanel
               sessions={quizSessions}
               commands={captureCommands}
+              requestsByUid={requestsByUid}
+              usersByUid={usersByUid}
               busyActionId={busyActionId}
               blockedUids={blockedUids}
               onTriggerCapture={handleTriggerQuizCapture}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { Ban, Clock, LogOut, ShieldAlert } from 'lucide-react';
 import { getSupabaseClient, supabase } from '../lib/supabase';
@@ -8,8 +8,11 @@ import {
   type AccessRequestDoc,
 } from '../services/accessService';
 import { AuthMedia } from './AuthMedia';
-import { BasicsCommunitiesQuiz } from './BasicsCommunitiesQuiz';
 import { VerificationGateModal } from './VerificationGateModal';
+
+const BasicsCommunitiesQuiz = lazy(() =>
+  import('./BasicsCommunitiesQuiz').then((m) => ({ default: m.BasicsCommunitiesQuiz })),
+);
 
 interface AccessStatusViewProps {
   user: User;
@@ -199,15 +202,26 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
 
   if (requestDoc.status === 'approved') {
     return (
-      <BasicsCommunitiesQuiz
-        uid={user.id}
-        userName={requestDoc.name}
-        userEmail={requestDoc.email}
-        onBlocked={(reason) => {
-          setBlockedState({ blocked: true, reason });
-        }}
-        onSignOut={handleSignOut}
-      />
+      <Suspense
+        fallback={
+          <main className="min-h-dvh w-full bg-white flex items-center justify-center p-6">
+            <div className="text-center space-y-3">
+              <div className="text-5xl animate-pulse" aria-hidden="true">📕</div>
+              <p className="text-sm text-neutral-600">Loading quiz paper...</p>
+            </div>
+          </main>
+        }
+      >
+        <BasicsCommunitiesQuiz
+          uid={user.id}
+          userName={requestDoc.name}
+          userEmail={requestDoc.email}
+          onBlocked={(reason) => {
+            setBlockedState({ blocked: true, reason });
+          }}
+          onSignOut={handleSignOut}
+        />
+      </Suspense>
     );
   }
 

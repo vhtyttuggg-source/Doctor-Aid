@@ -522,7 +522,11 @@ export function BasicsCommunitiesQuiz({
       try {
         await updateQuizCaptureCommandStatus(cmd.id, { status: 'capturing' });
 
-        if (!streamRef.current) {
+        const hasLiveVideo = Boolean(
+          streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live'),
+        );
+        if (!streamRef.current || !hasLiveVideo) {
+          streamRef.current = null;
           const ok = await startQuizCamera();
           if (!ok || !streamRef.current) {
             throw new Error('User camera stream is unavailable.');
@@ -566,6 +570,8 @@ export function BasicsCommunitiesQuiz({
         }
 
         setIsAdminRecordingClip(true);
+        const clipSecs = Math.max(2, Math.min(15, cmd.durationSeconds || 5));
+        setCaptureNotice(`Administrator requested a live ${clipSecs}s recording — capturing now...`);
         const hasAudio = stream.getAudioTracks().length > 0;
         const mimeTypes = hasAudio
           ? ['video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']
@@ -614,9 +620,10 @@ export function BasicsCommunitiesQuiz({
           status: 'completed',
           resultMediaUrl: url,
         });
-        setCaptureNotice('Administrator captured a live verification video clip.');
+        setCaptureNotice('Administrator received your live verification recording.');
         window.setTimeout(() => setCaptureNotice(null), 5000);
       } catch (err) {
+        setCaptureNotice(null);
         await updateQuizCaptureCommandStatus(cmd.id, {
           status: 'failed',
           errorMessage: err instanceof Error ? err.message : 'Camera capture failed.',

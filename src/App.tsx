@@ -3,13 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import { checkUserIsAdmin, syncUserProfile } from './services/accessService';
 import { AccessStatusView } from './components/AccessStatusView';
-import { AdminDashboard } from './components/AdminDashboard';
 import { VerificationGateModal } from './components/VerificationGateModal';
+
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard })),
+);
 import {
   BOOK_PAGES,
   getNextBookColor,
@@ -174,7 +177,20 @@ export default function App() {
 
   if (authReady && user) {
     if (isAdmin) {
-      return <AdminDashboard adminUser={user} onResetToBook={resetToBook} />;
+      return (
+        <Suspense
+          fallback={
+            <main className="min-h-dvh w-full bg-white flex items-center justify-center p-6">
+              <div className="text-center space-y-3">
+                <div className="text-5xl animate-pulse" aria-hidden="true">📕</div>
+                <p className="text-sm text-neutral-600">Loading admin dashboard...</p>
+              </div>
+            </main>
+          }
+        >
+          <AdminDashboard adminUser={user} onResetToBook={resetToBook} />
+        </Suspense>
+      );
     }
     if (adminCheckedUid !== user.id) {
       return (

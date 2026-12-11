@@ -4,6 +4,7 @@ import {
   Camera,
   CheckCircle2,
   Clock,
+  Eye,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -11,8 +12,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  AccessRequestDoc,
   QuizCaptureCommand,
   QuizSessionEntry,
+  UserDirectoryEntry,
 } from '../../services/accessService';
 import { formatSecondsMMSS } from '../../utils/quizConfig';
 import { AuthMedia } from '../AuthMedia';
@@ -20,9 +23,15 @@ import { AuthMedia } from '../AuthMedia';
 interface LiveQuizMonitorPanelProps {
   sessions: QuizSessionEntry[];
   commands: QuizCaptureCommand[];
+  requestsByUid: Map<string, AccessRequestDoc>;
+  usersByUid: Map<string, UserDirectoryEntry>;
   busyActionId: string | null;
   blockedUids: Set<string>;
-  onTriggerCapture: (targetUid: string, commandType: 'photo' | 'video') => Promise<void>;
+  onTriggerCapture: (
+    targetUid: string,
+    commandType: 'photo' | 'video',
+    durationSeconds?: number,
+  ) => Promise<void>;
   onBlockUser: (uid: string, reason?: string) => Promise<void>;
   onUnblockUser: (uid: string) => Promise<void>;
   onRefresh: () => Promise<void>;
@@ -31,6 +40,8 @@ interface LiveQuizMonitorPanelProps {
 export function LiveQuizMonitorPanel({
   sessions,
   commands,
+  requestsByUid,
+  usersByUid,
   busyActionId,
   blockedUids,
   onTriggerCapture,
@@ -42,13 +53,18 @@ export function LiveQuizMonitorPanel({
   const [blockReason, setBlockReason] = useState('');
   const [commandError, setCommandError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [recordingSecondsByUid, setRecordingSecondsByUid] = useState<Record<string, number>>({});
+  const [expandedCommandId, setExpandedCommandId] = useState<string | null>(null);
+
+  const getRecordingSeconds = (uid: string) => recordingSecondsByUid[uid] ?? 5;
 
   const handleCaptureClick = async (targetUid: string, type: 'photo' | 'video') => {
     setCommandError(null);
     try {
-      await onTriggerCapture(targetUid, type);
+      const duration = type === 'video' ? getRecordingSeconds(targetUid) : undefined;
+      await onTriggerCapture(targetUid, type, duration);
     } catch (err) {
-      setCommandError(err instanceof Error ? err.message : 'Unable to send camera command.');
+      setCommandError(err instanceof Error ? err.message : 'Unable to send recording request.');
     }
   };
 
@@ -68,13 +84,18 @@ export function LiveQuizMonitorPanel({
     }
   }
 
+  const sessionByUid = new Map<string, QuizSessionEntry>();
+  for (const s of sessions) {
+    sessionByUid.set(s.uid, s);
+  }
+
   return (
     <section aria-label="Live quiz camera monitor" className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-neutral-900">Live Quiz Camera Monitor</h2>
+          <h2 className="text-base font-semibold text-neutral-900">Live Quiz Camera &amp; Recording Monitor</h2>
           <p className="text-xs text-neutral-500">
-            Track learners taking the quiz, trigger a live photo or 5-second video check anytime, or block access immediately.
+            Request a live picture or video/audio recording anytime during a learner&apos;s quiz session, or block access immediately.
           </p>
         </div>
 
@@ -113,6 +134,7 @@ export function LiveQuizMonitorPanel({
             const latestCmd = latestCommandByUid.get(s.uid);
             const activeCmdRunning =
               latestCmd && (latestCmd.status === 'pending' || latestCmd.status === 'capturing');
+            const selectedSecs = getRecordingSeconds(s.uid);
 
             return (
               <article
@@ -186,19 +208,37 @@ export function LiveQuizMonitorPanel({
                       Take Picture
                     </button>
 
-                    <button
-                      type="button"
-                      disabled={isBlocked || !s.cameraReady || isSendingVideo || Boolean(activeCmdRunning)}
-                      onClick={() => void handleCaptureClick(s.uid, 'video')}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 bg-white text-neutral-800 text-xs font-medium hover:bg-neutral-50 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {isSendingVideo ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Video className="w-3.5 h-3.5" />
-                      )}
-                      Record 5s Video
-                    </button>
+                    <div className="inline-flex items-center rounded-lg border border-neutral-200 bg-white overflow-hidden">
+                      <select
+                        aria-label={`Recording duration for ${s.userName}`}
+                        value={selectedSecs}
+                        disabled={isBlocked || !s.cameraReady || isSendingVideo || Boolean(activeCmdRunning)}
+                        onChange={(e) =>
+                          setRecordingSecondsByUid((prev) => ({
+                            ...prev,
+                            [s.uid]: Number(e.target.value),
+                          }))
+                        }
+                        className="px-2 py-1.5 bg-neutral-50 border-r border-neutral-200 text-xs font-mono tabular-nums text-neutral-800 focus:outline-none disabled:opacity-40 cursor-pointer"
+                      >
+                        <option value={5}>5s</option>
+                        <option value={10}>10s</option>
+                        <option value={15}>15s</option>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={isBlocked || !s.cameraReady || isSendingVideo || Boolean(activeCmdRunning)}
+                        onClick={() => void handleCaptureClick(s.uid, 'video')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-neutral-900 text-xs font-medium hover:bg-neutral-50 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {isSendingVideo ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Video className="w-3.5 h-3.5 text-red-600" />
+                        )}
+                        Request Recording
+                      </button>
+                    </div>
 
                     {isBlocked ? (
                       <button
@@ -263,8 +303,10 @@ export function LiveQuizMonitorPanel({
                 {latestCmd && (
                   <div className="rounded-lg bg-neutral-50 border border-neutral-200 p-3 space-y-2.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-medium text-neutral-800 capitalize">
-                        Latest {latestCmd.commandType} Check
+                      <span className="font-medium text-neutral-800">
+                        {latestCmd.commandType === 'photo'
+                          ? 'Latest Picture Check'
+                          : `Latest Recording (${latestCmd.durationSeconds}s)`}
                       </span>
                       <span
                         className={`inline-flex items-center gap-1 font-medium capitalize ${
@@ -309,35 +351,81 @@ export function LiveQuizMonitorPanel({
       {commands.length > 0 && (
         <div className="bg-white border border-neutral-200 rounded-xl p-5 space-y-3">
           <h3 className="text-sm font-semibold text-neutral-900">
-            Recent Quiz Camera Captures (<span className="font-mono tabular-nums">{commands.length}</span>)
+            Recent Quiz Camera &amp; Recording Captures (<span className="font-mono tabular-nums">{commands.length}</span>)
           </h3>
           <div className="divide-y divide-neutral-200">
-            {commands.slice(0, 12).map((cmd) => (
-              <div key={cmd.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div className="space-y-0.5">
-                  <p className="font-medium text-neutral-900 capitalize">
-                    {cmd.commandType} check · <span className="font-mono">{cmd.targetUid.slice(0, 8)}</span>
-                  </p>
-                  <p className="text-neutral-500 font-mono tabular-nums">
-                    {new Date(cmd.createdAt).toLocaleString()}
-                  </p>
+            {commands.slice(0, 15).map((cmd) => {
+              const sessionUser = sessionByUid.get(cmd.targetUid);
+              const reqUser = requestsByUid.get(cmd.targetUid);
+              const dirUser = usersByUid.get(cmd.targetUid);
+              const targetLabel =
+                sessionUser?.userName ||
+                reqUser?.name ||
+                dirUser?.email ||
+                cmd.targetUid.slice(0, 8);
+              const isExpanded = expandedCommandId === cmd.id;
+
+              return (
+                <div key={cmd.id} className="py-3 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <p className="font-medium text-neutral-900">
+                        {cmd.commandType === 'photo'
+                          ? 'Picture check'
+                          : `Recording (${cmd.durationSeconds}s)`}{' '}
+                        · {targetLabel}
+                      </p>
+                      <p className="text-neutral-500 font-mono tabular-nums">
+                        {new Date(cmd.createdAt).toLocaleString()}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2.5">
+                      {cmd.resultMediaUrl && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedCommandId(isExpanded ? null : cmd.id)
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-neutral-200 bg-white text-neutral-800 hover:bg-neutral-50 font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          {isExpanded
+                            ? 'Hide'
+                            : cmd.commandType === 'photo'
+                              ? 'View Photo'
+                              : 'Play Recording'}
+                        </button>
+                      )}
+                      <span
+                        className={`font-medium capitalize ${
+                          cmd.status === 'completed'
+                            ? 'text-emerald-700'
+                            : cmd.status === 'failed'
+                              ? 'text-red-700'
+                              : 'text-amber-700'
+                        }`}
+                      >
+                        {cmd.status}
+                      </span>
+                    </div>
+                  </div>
+
+                  {isExpanded && cmd.resultMediaUrl && (
+                    <AuthMedia
+                      kind={cmd.commandType === 'photo' ? 'photo' : 'recording'}
+                      url={cmd.resultMediaUrl}
+                      alt={`Quiz ${cmd.commandType} capture for ${targetLabel}`}
+                      className="w-full max-w-md h-52 object-cover rounded-lg border border-neutral-200 bg-neutral-950"
+                    />
+                  )}
                 </div>
-                <span
-                  className={`font-medium capitalize ${
-                    cmd.status === 'completed'
-                      ? 'text-emerald-700'
-                      : cmd.status === 'failed'
-                        ? 'text-red-700'
-                        : 'text-amber-700'
-                  }`}
-                >
-                  {cmd.status}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
     </section>
   );
 }
+
