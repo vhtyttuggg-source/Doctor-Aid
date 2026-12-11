@@ -977,7 +977,7 @@ export function parseQuizImportText(
     return { valid: false, error: 'JSON must be an array of questions or a quiz object.' };
   }
 
-  // CSV parsing: category,prompt,option1,option2,option3,option4,correctIndex,explanation
+  // Flexible CSV parsing supporting both headered and headerless CSV files
   const lines = trimmed
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -987,51 +987,150 @@ export function parseQuizImportText(
     return { valid: false, error: 'CSV file contains no rows.' };
   }
 
-  const headerLower = lines[0].toLowerCase();
-  const startIndex = headerLower.includes('prompt') && headerLower.includes('option') ? 1 : 0;
+  const firstRowCols = splitCsvLine(lines[0]).map((c) => c.trim().toLowerCase());
+  const isKnownCsvHeader = firstRowCols.some((col) =>
+    [
+      'prompt',
+      'question',
+      'stem',
+      'option1',
+      'optiona',
+      'option_a',
+      'a',
+      'choice1',
+      'correctindex',
+      'correct_index',
+      'correctanswer',
+      'correct_answer',
+      'answer',
+    ].includes(col.replace(/[^a-z0-9_]/g, '')),
+  );
+
+  const startIndex = isKnownCsvHeader ? 1 : 0;
 
   if (lines.length <= startIndex) {
     return { valid: false, error: 'CSV must include at least one question row.' };
   }
 
   const parsedQuestions: QuizQuestion[] = [];
-  for (let rowIdx = startIndex; rowIdx < lines.length; rowIdx++) {
-    const cols = splitCsvLine(lines[rowIdx]);
-    if (cols.length < 5) {
+  if (isKnownCsvHeader) {
+    const colIndex = (aliases: string[]): number =>
+      firstRowCols.findIndex((h) => aliases.includes(h.replace(/[^a-z0-9_]/g, '')));
+
+    const idxCategory = colIndex(['category', 'section', 'topic', 'group', 'type']);
+    const idxPaper = colIndex(['paper', 'papergroup', 'paper_group', 'exampaper', 'exam_paper']);
+    const idxQNum = colIndex(['question_number', 'questionnumber', 'qnum', 'no', 'number', 'num']);
+    const idxPrompt = colIndex(['prompt', 'question', 'stem', 'text', 'title']);
+    const idxCorrect = colIndex([
+      'correctindex',
+      'correct_index',
+      'answerindex',
+      'answer_index',
+      'correctanswer',
+      'correct_answer',
+      'correctoption',
+      'correct_option',
+      'correct',
+      'answer',
+      'ans',
+    ]);
+    const idxExplanation = colIndex([
+      'explanation',
+      'rationale',
+      'reason',
+      'feedback',
+      'note',
+      'solution',
+    ]);
+
+    const optionColSets = [
+      ['option1', 'option2', 'option3', 'option4', 'option5', 'option6', 'option7', 'option8'],
+      ['optiona', 'optionb', 'optionc', 'optiond', 'optione', 'optionf'],
+      ['option_a', 'option_b', 'option_c', 'option_d', 'option_e', 'option_f'],
+      ['choice1', 'choice2', 'choice3', 'choice4', 'choice5', 'choice6'],
+      ['a', 'b', 'c', 'd', 'e', 'f'],
+    ];
+
+    let optionColIndices: number[] = [];
+    for (const set of optionColSets) {
+      const matched = set
+        .map((name) => firstRowCols.findIndex((h) => h.replace(/[^a-z0-9_]/g, '') === name))
+        .filter((i) => i >= 0);
+      if (matched.length >= 2) {
+        optionColIndices = matched;
+        break;
+      }
+    }
+
+    if (idxPrompt < 0 || optionColIndices.length < 2 || idxCorrect < 0) {
       return {
         valid: false,
-        error: `CSV row ${rowIdx + 1} needs at least: category, prompt, option1, option2, correctIndex.`,
+        error:
+          'CSV header must include prompt/question, at least two option columns (e.g. option1..option4 or a..d), and correctIndex/answer.',
       };
     }
 
-    const [rawCategory, rawPrompt, opt1, opt2, opt3, opt4, rawCorrect, rawExplanation] = cols;
-    let options: string[];
-    let correctStr: string;
-    let explanation: string;
+    for (let rowIdx = startIndex; rowIdx < lines.length; rowIdx++) {
+      const cols = splitCsvLine(lines[rowIdx]);
+      const rawCategory = idxCategory >= 0 ? (cols[idxCategory] ?? '').trim() : '';
+      const rawPaper = idxPaper >= 0 ? normalizeQuizPaperGroup(cols[idxPaper]) : null;
+      const rawQNum = idxQNum >= 0 ? (cols[idxQNum] ?? '').trim() : '';
+      const rawPrompt = (cols[idxPrompt] ?? '').trim();
+      const options = optionColIndices.map((i) => (cols[i] ?? '').trim()).filter(Boolean);
+      const rawCorrect = (cols[idxCorrect] ?? '').trim();
+      const explanation =
+        idxExplanation >= 0 ? (cols[idxExplanation] ?? '').trim() : '';
 
-    if (cols.length >= 7) {
-      options = [opt1, opt2, opt3, opt4].filter((o) => typeof o === 'string' && o.length > 0);
-      correctStr = rawCorrect ?? '0';
-      explanation = rawExplanation || '';
-    } else {
-      options = cols.slice(2, cols.length - 1).filter(Boolean);
-      correctStr = cols[cols.length - 1] ?? '0';
-      explanation = '';
+      const correctIndex = resolveFlexibleCorrectIndex({ answer: rawCorrect }, options);
+
+      const qObj: QuizQuestion = {
+        id: `csv-${rowIdx + 1}`,
+        category: rawCategory || 'basics',
+        prompt: rawPrompt,
+        options,
+        correctIndex,
+        explanation: explanation || 'Verified answer.',
+      };
+      if (rawPaper) qObj.paper = rawPaper;
+      if (rawQNum) qObj.questionNumber = rawQNum;
+      parsedQuestions.push(qObj);
     }
+  } else {
+    for (let rowIdx = startIndex; rowIdx < lines.length; rowIdx++) {
+      const cols = splitCsvLine(lines[rowIdx]);
+      if (cols.length < 5) {
+        return {
+          valid: false,
+          error: `CSV row ${rowIdx + 1} needs at least: category, prompt, option1, option2, correctIndex.`,
+        };
+      }
 
-    let correctIndex = Number.parseInt(correctStr, 10);
-    if (Number.isNaN(correctIndex) && /^[a-d]$/i.test(correctStr.trim())) {
-      correctIndex = correctStr.trim().toUpperCase().charCodeAt(0) - 65;
+      const [rawCategory, rawPrompt, opt1, opt2, opt3, opt4, rawCorrect, rawExplanation] = cols;
+      let options: string[];
+      let correctStr: string;
+      let explanation: string;
+
+      if (cols.length >= 7) {
+        options = [opt1, opt2, opt3, opt4].filter((o) => typeof o === 'string' && o.length > 0);
+        correctStr = rawCorrect ?? '0';
+        explanation = rawExplanation || '';
+      } else {
+        options = cols.slice(2, cols.length - 1).filter(Boolean);
+        correctStr = cols[cols.length - 1] ?? '0';
+        explanation = '';
+      }
+
+      const correctIndex = resolveFlexibleCorrectIndex({ answer: correctStr }, options);
+
+      parsedQuestions.push({
+        id: `csv-${rowIdx + 1}`,
+        category: rawCategory || 'basics',
+        prompt: rawPrompt || '',
+        options,
+        correctIndex,
+        explanation: explanation || 'Verified answer.',
+      });
     }
-
-    parsedQuestions.push({
-      id: `csv-${rowIdx + 1}`,
-      category: rawCategory || 'basics',
-      prompt: rawPrompt || '',
-      options,
-      correctIndex,
-      explanation: explanation || 'Verified answer.',
-    });
   }
 
   const check = validateAndNormalizeQuizConfig({
@@ -1061,15 +1160,56 @@ function normalizeCsvInputIfCategoryMissing(
     return { normalizedContent: trimmed, explicitMeta: [] };
   }
 
-  const headerCols = splitCsvLine(lines[0]).map((c) => c.toLowerCase());
-  const hasCategoryCol = headerCols[0] === 'category' || headerCols[0] === 'paper';
-  const looksLikePromptHeader = headerCols[0] === 'prompt' || headerCols[0] === 'question';
+  const headerCols = splitCsvLine(lines[0]).map((c) =>
+    c.trim().toLowerCase().replace(/[^a-z0-9_]/g, ''),
+  );
+  const categoryIdx = headerCols.findIndex((c) =>
+    ['category', 'section', 'topic', 'group', 'type'].includes(c),
+  );
+  const paperIdx = headerCols.findIndex((c) =>
+    ['paper', 'papergroup', 'paper_group', 'exampaper', 'exam_paper'].includes(c),
+  );
+  const hasHeaderKeywords = headerCols.some((c) =>
+    [
+      'prompt',
+      'question',
+      'stem',
+      'option1',
+      'optiona',
+      'option_a',
+      'a',
+      'choice1',
+      'correctindex',
+      'correct_index',
+      'correctanswer',
+      'correct_answer',
+      'answer',
+    ].includes(c),
+  );
 
-  if (looksLikePromptHeader && !hasCategoryCol) {
-    const normalizedContent = lines
-      .map((line, idx) => (idx === 0 ? `category,${line}` : `${fallbackCategory},${line}`))
-      .join('\n');
-    const explicitMeta = lines.slice(1).map(() => ({
+  if (hasHeaderKeywords) {
+    const explicitMeta = lines.slice(1).map((line) => {
+      const cols = splitCsvLine(line);
+      const rawCat = categoryIdx >= 0 ? (cols[categoryIdx] ?? '').trim() : '';
+      return {
+        hasCategory: rawCat.length > 0,
+        rawCategory: rawCat,
+        hasPaper: paperIdx >= 0 && (cols[paperIdx] ?? '').trim().length > 0,
+      };
+    });
+    return { normalizedContent: trimmed, explicitMeta };
+  }
+
+  const firstToken = normalizePaperCategory(headerCols[0] || '');
+  const firstColIsCategory =
+    headerCols[0] === 'basics' ||
+    headerCols[0] === 'basic' ||
+    headerCols[0] === 'communities' ||
+    headerCols[0] === 'community';
+
+  if (!firstColIsCategory && firstToken !== 'basics' && firstToken !== 'communities') {
+    const normalizedContent = lines.map((line) => `${fallbackCategory},${line}`).join('\n');
+    const explicitMeta = lines.map(() => ({
       hasCategory: false,
       rawCategory: '',
       hasPaper: false,
@@ -1077,22 +1217,7 @@ function normalizeCsvInputIfCategoryMissing(
     return { normalizedContent, explicitMeta };
   }
 
-  if (!looksLikePromptHeader && !hasCategoryCol) {
-    const firstToken = normalizePaperCategory(headerCols[0] || '');
-    if (firstToken !== 'basics' && firstToken !== 'communities') {
-      const normalizedContent = lines.map((line) => `${fallbackCategory},${line}`).join('\n');
-      const explicitMeta = lines.map(() => ({
-        hasCategory: false,
-        rawCategory: '',
-        hasPaper: false,
-      }));
-      return { normalizedContent, explicitMeta };
-    }
-  }
-
-  const startIndex =
-    lines[0].toLowerCase().includes('prompt') && lines[0].toLowerCase().includes('option') ? 1 : 0;
-  const explicitMeta = lines.slice(startIndex).map((line) => {
+  const explicitMeta = lines.map((line) => {
     const cols = splitCsvLine(line);
     const rawCat = (cols[0] ?? '').trim();
     return {

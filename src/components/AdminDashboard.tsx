@@ -528,7 +528,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                 [
                   { id: 'paper1', label: 'Paper 1' },
                   { id: 'paper2', label: 'Paper 2' },
-                  { id: 'classical', label: 'Classical' },
+                  { id: 'classical', label: 'Paper 3 (Classical)' },
                 ] as const
               ).map(({ id, label }) => {
                 const count = quizConfig.questions.filter(

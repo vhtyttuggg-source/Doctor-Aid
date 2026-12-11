@@ -40,83 +40,121 @@ interface QuizTimerManagerProps {
 type PaperTab = 'all' | QuizPaperGroup;
 type CategoryFilterTab = 'all' | 'basics' | 'communities';
 type UploadMergeMode = 'replace' | 'append';
+type PaperSlotKey = `${'basics' | 'communities'}:${QuizPaperGroup}`;
 
 const QUESTIONS_PER_PAGE = 20;
 
-const PAPER_CARD_META: Array<{
-  id: QuizPaperGroup;
-  title: string;
-  subtitle: string;
+const UPLOAD_SECTIONS: Array<{
+  category: 'basics' | 'communities';
+  heading: string;
+  description: string;
+  accentClass: string;
   borderClass: string;
   bgClass: string;
-  accentClass: string;
-  sampleFilePrefix: string;
+  cards: Array<{
+    paper: QuizPaperGroup;
+    title: string;
+    subtitle: string;
+    samplePrefix: string;
+  }>;
 }> = [
   {
-    id: 'paper1',
-    title: 'Paper 1',
-    subtitle: 'Basic Paper 1 Bank',
+    category: 'basics',
+    heading: 'Basic Questions Bank · CSV & JSON Upload',
+    description:
+      'Upload separate CSV or JSON files strictly for Basic Paper 1, Basic Paper 2, and Basic Paper 3 (Classical).',
+    accentClass: 'text-slate-800',
     borderClass: 'border-slate-300',
     bgClass: 'bg-slate-50/70 hover:bg-slate-100/70',
-    accentClass: 'text-slate-800',
-    sampleFilePrefix: 'paper1',
+    cards: [
+      {
+        paper: 'paper1',
+        title: 'Basic · Paper 1',
+        subtitle: 'First Basic Exam Paper (CSV / JSON)',
+        samplePrefix: 'basic-paper1',
+      },
+      {
+        paper: 'paper2',
+        title: 'Basic · Paper 2',
+        subtitle: 'Second Basic Exam Paper (CSV / JSON)',
+        samplePrefix: 'basic-paper2',
+      },
+      {
+        paper: 'classical',
+        title: 'Basic · Paper 3 (Classical)',
+        subtitle: 'Third / Classical Basic Paper (CSV / JSON)',
+        samplePrefix: 'basic-paper3-classical',
+      },
+    ],
   },
   {
-    id: 'paper2',
-    title: 'Paper 2',
-    subtitle: 'Community / Second Paper Bank',
+    category: 'communities',
+    heading: 'Community Questions Bank · CSV & JSON Upload',
+    description:
+      'Upload separate CSV or JSON files strictly for Community Paper 1, Community Paper 2, and Community Paper 3 (Classical).',
+    accentClass: 'text-emerald-700',
     borderClass: 'border-emerald-300',
     bgClass: 'bg-emerald-50/60 hover:bg-emerald-50',
-    accentClass: 'text-emerald-700',
-    sampleFilePrefix: 'paper2',
-  },
-  {
-    id: 'classical',
-    title: 'Classical',
-    subtitle: 'Classical Exam Paper Bank',
-    borderClass: 'border-amber-300',
-    bgClass: 'bg-amber-50/60 hover:bg-amber-50',
-    accentClass: 'text-amber-700',
-    sampleFilePrefix: 'classical',
+    cards: [
+      {
+        paper: 'paper1',
+        title: 'Community · Paper 1',
+        subtitle: 'First Community Exam Paper (CSV / JSON)',
+        samplePrefix: 'community-paper1',
+      },
+      {
+        paper: 'paper2',
+        title: 'Community · Paper 2',
+        subtitle: 'Second Community Exam Paper (CSV / JSON)',
+        samplePrefix: 'community-paper2',
+      },
+      {
+        paper: 'classical',
+        title: 'Community · Paper 3 (Classical)',
+        subtitle: 'Third / Classical Community Paper (CSV / JSON)',
+        samplePrefix: 'community-paper3-classical',
+      },
+    ],
   },
 ];
 
-function createSampleJsonForPaper(paper: QuizPaperGroup, strategy: QuizCategoryStrategy) {
-  const paperName = paper === 'paper1' ? 'Paper 1' : paper === 'paper2' ? 'Paper 2' : 'Classical';
-  const basicSample = {
-    paper,
-    category: 'basics' as const,
-    prompt: `${paperName} · Basic question example: Which principle ensures clear team handovers?`,
-    options: [
-      'SBAR communication',
-      'Unstructured notes',
-      'Delayed reporting',
-      'Omitting allergies',
-    ],
-    correctIndex: 0,
-    explanation: 'Standardized SBAR ensures Situation, Background, Assessment, and Recommendation are clearly shared.',
-  };
-  const communitySample = {
-    paper,
-    category: 'communities' as const,
-    prompt: `${paperName} · Community question example: What strengthens community engagement?`,
-    options: [
-      'Top-down mandates only',
-      'Shared norms, respectful feedback, and accessible resources',
-      'Limiting information access',
-      'Avoiding dialogue',
-    ],
-    correctIndex: 1,
-    explanation: 'Communities thrive when members have clear norms, respectful peer feedback, and open dialogue.',
-  };
-
-  if (strategy === 'basics') {
-    return [basicSample];
+function createSampleJsonForSlot(paper: QuizPaperGroup, category: 'basics' | 'communities') {
+  const paperName =
+    paper === 'paper1' ? 'Paper 1' : paper === 'paper2' ? 'Paper 2' : 'Paper 3 (Classical)';
+  if (category === 'basics') {
+    return [
+      {
+        paper,
+        category: 'basics' as const,
+        prompt: `${paperName} · Basic question example: Which principle ensures clear team handovers?`,
+        options: [
+          'SBAR communication',
+          'Unstructured notes',
+          'Delayed reporting',
+          'Omitting allergies',
+        ],
+        correctIndex: 0,
+        explanation:
+          'Standardized SBAR ensures Situation, Background, Assessment, and Recommendation are clearly shared.',
+      },
+    ];
   }
-  if (strategy === 'communities') {
-    return [communitySample];
-  }
-  return [basicSample, communitySample];
+  return [
+    {
+      paper,
+      category: 'communities' as const,
+      prompt: `${paperName} · Community question example: What strengthens community engagement?`,
+      options: [
+        'Top-down mandates only',
+        'Shared norms, respectful feedback, and accessible resources',
+        'Limiting information access',
+        'Avoiding dialogue',
+      ],
+      correctIndex: 1,
+      explanation:
+        'Communities thrive when members have clear norms, respectful peer feedback, and open dialogue.',
+    },
+  ];
 }
 
 export function QuizTimerManager({
@@ -153,17 +191,13 @@ export function QuizTimerManager({
   const [combinedCategoryStrategy, setCombinedCategoryStrategy] =
     useState<QuizCategoryStrategy>('auto');
 
-  const [paperUploadModes, setPaperUploadModes] = useState<Record<QuizPaperGroup, UploadMergeMode>>({
-    paper1: 'replace',
-    paper2: 'replace',
-    classical: 'replace',
-  });
-  const [paperCategoryStrategies, setPaperCategoryStrategies] = useState<
-    Record<QuizPaperGroup, QuizCategoryStrategy>
-  >({
-    paper1: 'basics',
-    paper2: 'communities',
-    classical: 'auto',
+  const [slotUploadModes, setSlotUploadModes] = useState<Record<PaperSlotKey, UploadMergeMode>>({
+    'basics:paper1': 'replace',
+    'basics:paper2': 'replace',
+    'basics:classical': 'replace',
+    'communities:paper1': 'replace',
+    'communities:paper2': 'replace',
+    'communities:classical': 'replace',
   });
 
   const [error, setError] = useState<string | null>(null);
@@ -236,9 +270,10 @@ export function QuizTimerManager({
     setCurrentPage(1);
   }, [activePaperTab, categoryFilter, questionSearch]);
 
-  const handleUploadSinglePaperFile = async (
+  const handleUploadPaperSlotFile = async (
     e: React.ChangeEvent<HTMLInputElement>,
     targetPaper: QuizPaperGroup,
+    targetCategory: 'basics' | 'communities',
   ) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -250,9 +285,9 @@ export function QuizTimerManager({
 
     try {
       const text = await file.text();
-      const strategy = paperCategoryStrategies[targetPaper];
-      const mergeMode = paperUploadModes[targetPaper];
-      const parsed = parsePaperQuizImportText(text, targetPaper, strategy, file.name, {
+      const slotKey: PaperSlotKey = `${targetCategory}:${targetPaper}`;
+      const mergeMode = slotUploadModes[slotKey];
+      const parsed = parsePaperQuizImportText(text, targetPaper, targetCategory, file.name, {
         strictCategory: true,
       });
 
@@ -265,12 +300,16 @@ export function QuizTimerManager({
         if (mergeMode === 'append') {
           return [...prev, ...parsed.questions!];
         }
-        const keptOthers = prev.filter((item) => getQuestionPaperGroup(item) !== targetPaper);
+        const keptOthers = prev.filter((item) => {
+          const itemPaper = getQuestionPaperGroup(item);
+          const itemCat = item.category.toLowerCase() === 'communities' ? 'communities' : 'basics';
+          return !(itemPaper === targetPaper && itemCat === targetCategory);
+        });
         return [...keptOthers, ...parsed.questions!];
       });
 
       setActivePaperTab(targetPaper);
-      setCategoryFilter('all');
+      setCategoryFilter(targetCategory);
       setCurrentPage(1);
       setIsDirty(true);
 
@@ -279,9 +318,10 @@ export function QuizTimerManager({
           ? 'Paper 1'
           : targetPaper === 'paper2'
             ? 'Paper 2'
-            : 'Classical';
+            : 'Paper 3 (Classical)';
+      const catLabel = targetCategory === 'basics' ? 'Basic Questions' : 'Community Questions';
       setNotice(
-        `${mergeMode === 'replace' ? 'Loaded' : 'Added'} ${parsed.questions.length} questions into ${paperTitle} (${parsed.basicsCount ?? 0} Basic, ${parsed.communitiesCount ?? 0} Community) from ${file.name}. Click "Publish Now" to make them live.`,
+        `${mergeMode === 'replace' ? 'Loaded' : 'Added'} ${parsed.questions.length} ${catLabel} into ${paperTitle} from ${file.name}. Click "Publish Now" to make them live.`,
       );
       if (parsed.warning) {
         setWarningNote(parsed.warning);
@@ -347,16 +387,21 @@ export function QuizTimerManager({
     }
   };
 
-  const downloadPaperSample = (paper: QuizPaperGroup, kind: 'json' | 'csv') => {
-    const samples = createSampleJsonForPaper(paper, paperCategoryStrategies[paper]);
+  const downloadSlotSample = (
+    paper: QuizPaperGroup,
+    category: 'basics' | 'communities',
+    samplePrefix: string,
+    kind: 'json' | 'csv',
+  ) => {
+    const samples = createSampleJsonForSlot(paper, category);
     const content =
       kind === 'json'
         ? JSON.stringify(samples, null, 2)
         : [
-            'category,prompt,option1,option2,option3,option4,correctIndex,explanation',
+            'category,paper,prompt,option1,option2,option3,option4,correctIndex,explanation',
             ...samples.map(
               (s) =>
-                `${s.category},"${s.prompt.replace(/"/g, '""')}","${s.options[0]}","${s.options[1]}","${s.options[2]}","${s.options[3]}",${s.correctIndex},"${s.explanation}"`,
+                `${s.category},${s.paper},"${s.prompt.replace(/"/g, '""')}","${s.options[0]}","${s.options[1]}","${s.options[2]}","${s.options[3]}",${s.correctIndex},"${s.explanation}"`,
             ),
           ].join('\n');
 
@@ -366,7 +411,7 @@ export function QuizTimerManager({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${paper}-template.${kind}`;
+    a.download = `${samplePrefix}-template.${kind}`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -834,8 +879,8 @@ export function QuizTimerManager({
           'paper2-timer',
         )}
         {renderForcedTimerCard(
-          'Classical Timer',
-          'Forced countdown when learner opens Classical.',
+          'Paper 3 (Classical) Timer',
+          'Forced countdown when learner opens Paper 3 (Classical).',
           'text-amber-700',
           classicalTimer,
           setClassicalTimer,
@@ -908,141 +953,141 @@ export function QuizTimerManager({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        {PAPER_CARD_META.map((paperMeta) => {
-          const mergeMode = paperUploadModes[paperMeta.id];
-          const categoryMode = paperCategoryStrategies[paperMeta.id];
-          const statsForPaper = paperCounts[paperMeta.id];
-
-          return (
-            <div
-              key={paperMeta.id}
-              className={`bg-white border ${paperMeta.borderClass} rounded-xl p-4 space-y-3`}
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-1.5">
-                    {paperMeta.id === 'classical' ? (
-                      <Award className={`w-4 h-4 ${paperMeta.accentClass}`} />
-                    ) : paperMeta.id === 'paper2' ? (
-                      <Users className={`w-4 h-4 ${paperMeta.accentClass}`} />
-                    ) : (
-                      <BookOpen className={`w-4 h-4 ${paperMeta.accentClass}`} />
-                    )}
-                    <h3 className="text-sm font-semibold text-neutral-900">{paperMeta.title}</h3>
-                  </div>
-                  <p className={`text-[11px] ${paperMeta.accentClass}`}>{paperMeta.subtitle}</p>
-                </div>
-
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => downloadPaperSample(paperMeta.id, 'json')}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Download className="w-3 h-3" />
-                    JSON
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => downloadPaperSample(paperMeta.id, 'csv')}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Download className="w-3 h-3" />
-                    CSV
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-3 text-center border border-neutral-200 rounded-lg divide-x divide-neutral-200 bg-neutral-50 py-1.5 text-[11px]">
-                <div>
-                  <span className="text-neutral-500">Total </span>
-                  <span className="font-mono font-semibold text-neutral-900">
-                    {statsForPaper.total}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-neutral-500">Basic </span>
-                  <span className="font-mono font-semibold text-neutral-900">
-                    {statsForPaper.basics}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-neutral-500">Comm </span>
-                  <span className="font-mono font-semibold text-neutral-900">
-                    {statsForPaper.communities}
-                  </span>
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <select
-                  value={categoryMode}
-                  onChange={(e) =>
-                    setPaperCategoryStrategies((prev) => ({
-                      ...prev,
-                      [paperMeta.id]: e.target.value as QuizCategoryStrategy,
-                    }))
-                  }
-                  aria-label={`${paperMeta.title} category mode`}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-neutral-200 bg-white text-xs font-medium text-neutral-800 focus:outline-none focus:ring-2 focus:ring-red-500 cursor-pointer"
-                >
-                  <option value="basics">Basic Questions Only (Strict)</option>
-                  <option value="communities">Community Questions Only (Strict)</option>
-                  <option value="auto">Auto-Differentiate (Basic &amp; Community)</option>
-                </select>
-
-                <div className="flex items-center gap-1 p-1 bg-neutral-100 rounded-lg">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPaperUploadModes((prev) => ({ ...prev, [paperMeta.id]: 'replace' }))
-                    }
-                    className={`flex-1 py-1 px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                      mergeMode === 'replace'
-                        ? 'bg-white text-neutral-900 shadow-xs'
-                        : 'text-neutral-600 hover:text-neutral-900'
-                    }`}
-                  >
-                    Replace {paperMeta.title}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPaperUploadModes((prev) => ({ ...prev, [paperMeta.id]: 'append' }))
-                    }
-                    className={`flex-1 py-1 px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                      mergeMode === 'append'
-                        ? 'bg-white text-neutral-900 shadow-xs'
-                        : 'text-neutral-600 hover:text-neutral-900'
-                    }`}
-                  >
-                    Add to {paperMeta.title}
-                  </button>
-                </div>
-              </div>
-
-              <label
-                className={`flex flex-col items-center justify-center gap-1.5 border border-dashed ${paperMeta.borderClass} rounded-xl p-4 ${paperMeta.bgClass} transition-colors cursor-pointer text-center`}
-              >
-                <FileUp className={`w-4 h-4 ${paperMeta.accentClass}`} />
-                <span className="text-xs font-medium text-neutral-900">
-                  Upload File to {paperMeta.title}
-                </span>
-                <span className="text-[11px] text-neutral-500">
-                  Accepts .json &amp; .csv (including wrapped JSON)
-                </span>
-                <input
-                  type="file"
-                  accept=".json,.csv,application/json,text/csv"
-                  onChange={(e) => void handleUploadSinglePaperFile(e, paperMeta.id)}
-                  className="sr-only"
-                />
-              </label>
+      {UPLOAD_SECTIONS.map((sectionGroup) => (
+        <div key={sectionGroup.category} className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className={`text-sm font-semibold ${sectionGroup.accentClass}`}>
+                {sectionGroup.heading}
+              </h3>
+              <p className="text-xs text-neutral-500">{sectionGroup.description}</p>
             </div>
-          );
-        })}
-      </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            {sectionGroup.cards.map((card) => {
+              const slotKey: PaperSlotKey = `${sectionGroup.category}:${card.paper}`;
+              const mergeMode = slotUploadModes[slotKey];
+              const countForSlot =
+                sectionGroup.category === 'basics'
+                  ? paperCounts[card.paper].basics
+                  : paperCounts[card.paper].communities;
+
+              return (
+                <div
+                  key={slotKey}
+                  className={`bg-white border ${sectionGroup.borderClass} rounded-xl p-4 space-y-3`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        {card.paper === 'classical' ? (
+                          <Award className={`w-4 h-4 ${sectionGroup.accentClass}`} />
+                        ) : sectionGroup.category === 'communities' ? (
+                          <Users className={`w-4 h-4 ${sectionGroup.accentClass}`} />
+                        ) : (
+                          <BookOpen className={`w-4 h-4 ${sectionGroup.accentClass}`} />
+                        )}
+                        <h4 className="text-sm font-semibold text-neutral-900">{card.title}</h4>
+                      </div>
+                      <p className={`text-[11px] ${sectionGroup.accentClass}`}>{card.subtitle}</p>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadSlotSample(
+                            card.paper,
+                            sectionGroup.category,
+                            card.samplePrefix,
+                            'csv',
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" />
+                        CSV
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadSlotSample(
+                            card.paper,
+                            sectionGroup.category,
+                            card.samplePrefix,
+                            'json',
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 text-[11px] font-medium text-neutral-700 hover:bg-neutral-50 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" />
+                        JSON
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between border border-neutral-200 rounded-lg bg-neutral-50 px-3 py-1.5 text-xs">
+                    <span className="text-neutral-600 font-medium">Loaded in {card.title}</span>
+                    <span className="font-mono tabular-nums font-semibold text-neutral-900">
+                      {countForSlot} Q
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1 p-1 bg-neutral-100 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSlotUploadModes((prev) => ({ ...prev, [slotKey]: 'replace' }))
+                      }
+                      className={`flex-1 py-1 px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                        mergeMode === 'replace'
+                          ? 'bg-white text-neutral-900 shadow-xs'
+                          : 'text-neutral-600 hover:text-neutral-900'
+                      }`}
+                    >
+                      Replace Slot
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSlotUploadModes((prev) => ({ ...prev, [slotKey]: 'append' }))
+                      }
+                      className={`flex-1 py-1 px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                        mergeMode === 'append'
+                          ? 'bg-white text-neutral-900 shadow-xs'
+                          : 'text-neutral-600 hover:text-neutral-900'
+                      }`}
+                    >
+                      Add to Slot
+                    </button>
+                  </div>
+
+                  <label
+                    className={`flex flex-col items-center justify-center gap-1.5 border border-dashed ${sectionGroup.borderClass} rounded-xl p-4 ${sectionGroup.bgClass} transition-colors cursor-pointer text-center`}
+                  >
+                    <FileUp className={`w-4 h-4 ${sectionGroup.accentClass}`} />
+                    <span className="text-xs font-medium text-neutral-900">
+                      Upload CSV / JSON to {card.title}
+                    </span>
+                    <span className="text-[11px] text-neutral-500">
+                      Strict {sectionGroup.category === 'basics' ? 'Basic' : 'Community'} validation
+                    </span>
+                    <input
+                      type="file"
+                      accept=".csv,.json,text/csv,application/json"
+                      onChange={(e) =>
+                        void handleUploadPaperSlotFile(e, card.paper, sectionGroup.category)
+                      }
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ))}
 
       <div className="bg-white border border-neutral-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1053,7 +1098,7 @@ export function QuizTimerManager({
                   { id: 'all', label: `All Papers (${questions.length})` },
                   { id: 'paper1', label: `Paper 1 (${paperCounts.paper1.total})` },
                   { id: 'paper2', label: `Paper 2 (${paperCounts.paper2.total})` },
-                  { id: 'classical', label: `Classical (${paperCounts.classical.total})` },
+                  { id: 'classical', label: `Paper 3 · Classical (${paperCounts.classical.total})` },
                 ] as const
               ).map((tab) => (
                 <button
@@ -1155,7 +1200,7 @@ export function QuizTimerManager({
                         >
                           <option value="paper1">Paper 1</option>
                           <option value="paper2">Paper 2</option>
-                          <option value="classical">Classical</option>
+                          <option value="classical">Paper 3 (Classical)</option>
                         </select>
 
                         <select

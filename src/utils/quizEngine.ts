@@ -13,12 +13,12 @@ export interface PaperGroupMeta {
 export const QUIZ_PAPER_GROUPS: PaperGroupMeta[] = [
   { id: 'paper1', code: 'Paper 1', label: 'Paper 1', shortLabel: 'P1' },
   { id: 'paper2', code: 'Paper 2', label: 'Paper 2', shortLabel: 'P2' },
-  { id: 'classical', code: 'Classical', label: 'Classical', shortLabel: 'CL' },
+  { id: 'classical', code: 'Paper 3 (Classical)', label: 'Paper 3 · Classical', shortLabel: 'P3' },
 ];
 
 export function getPaperGroupLabel(paper: QuizPaperGroup): string {
   if (paper === 'paper2') return 'Paper 2';
-  if (paper === 'classical') return 'Classical';
+  if (paper === 'classical') return 'Paper 3 (Classical)';
   return 'Paper 1';
 }
 

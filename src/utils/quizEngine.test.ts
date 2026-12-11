@@ -381,3 +381,51 @@ test('Basic Paper 1 default upload keeps 100% of q4tm3vhs_b8ce8a98.json in basic
   assert.equal(wrappedOk.communitiesCount, 1);
 });
 
+test('supports Basic Paper 2 and Basic Paper 3 (Classical) CSV uploads with flexible headers and strict validation', () => {
+  const basicPaper2Csv = [
+    'question_number,question,A,B,C,D,answer,explanation',
+    '1,"What is the normal gestational age at term?","28-32 weeks","37-42 weeks","43-45 weeks","20-24 weeks","B","Term gestation is 37 to 42 completed weeks."',
+    '2,"Which vitamin prevents neural tube defects?","Vitamin C","Folic acid","Vitamin K","Vitamin D","Folic acid","Periconceptional folic acid lowers NTD risk."',
+  ].join('\n');
+
+  const p2Upload = parsePaperQuizImportText(basicPaper2Csv, 'paper2', 'basics', 'basic-paper2.csv');
+  assert.equal(p2Upload.valid, true);
+  assert.equal(p2Upload.questions?.length, 2);
+  assert.equal(p2Upload.basicsCount, 2);
+  assert.equal(p2Upload.communitiesCount, 0);
+  assert.equal(p2Upload.questions?.[0].paper, 'paper2');
+  assert.equal(p2Upload.questions?.[0].category, 'basics');
+  assert.equal(p2Upload.questions?.[0].correctIndex, 1);
+  assert.equal(p2Upload.questions?.[1].correctIndex, 1);
+
+  const basicPaper3Csv = [
+    'prompt,option1,option2,option3,option4,correctIndex,explanation',
+    '"Which ligament supports the uterus laterally?","Round ligament","Broad ligament","Ovarian ligament","Uterosacral ligament",1,"Broad ligament provides lateral support."',
+  ].join('\n');
+
+  const p3Upload = parsePaperQuizImportText(
+    basicPaper3Csv,
+    'classical',
+    'basics',
+    'basic-paper3.csv',
+  );
+  assert.equal(p3Upload.valid, true);
+  assert.equal(p3Upload.questions?.length, 1);
+  assert.equal(p3Upload.questions?.[0].paper, 'classical');
+  assert.equal(p3Upload.questions?.[0].category, 'basics');
+
+  const conflictingCsv = [
+    'category,prompt,option1,option2,option3,option4,correctIndex,explanation',
+    'communities,"Which outreach policy helps clinics?","Door-to-door","None","Delay","Ignore",0,"Outreach helps."',
+  ].join('\n');
+  const strictRejectCsv = parsePaperQuizImportText(
+    conflictingCsv,
+    'paper2',
+    'basics',
+    'wrong-cat.csv',
+  );
+  assert.equal(strictRejectCsv.valid, false);
+  assert.ok(strictRejectCsv.error?.includes('Strict validation failed'));
+});
+
+
