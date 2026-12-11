@@ -1,6 +1,33 @@
-import type { QuizCategory, QuizQuestion } from '../data/basicsCommunitiesQuiz';
+import type { QuizCategory, QuizPaperGroup, QuizQuestion } from '../data/basicsCommunitiesQuiz';
 
 export type QuizTopicFilter = 'all' | QuizCategory;
+export type QuizPaperFilter = 'all' | QuizPaperGroup;
+
+export interface PaperGroupMeta {
+  id: QuizPaperGroup;
+  code: string;
+  label: string;
+  shortLabel: string;
+}
+
+export const QUIZ_PAPER_GROUPS: PaperGroupMeta[] = [
+  { id: 'paper1', code: 'Paper 1', label: 'Paper 1', shortLabel: 'P1' },
+  { id: 'paper2', code: 'Paper 2', label: 'Paper 2', shortLabel: 'P2' },
+  { id: 'classical', code: 'Classical', label: 'Classical', shortLabel: 'CL' },
+];
+
+export function getPaperGroupLabel(paper: QuizPaperGroup): string {
+  if (paper === 'paper2') return 'Paper 2';
+  if (paper === 'classical') return 'Classical';
+  return 'Paper 1';
+}
+
+export function getQuestionPaperGroup(question: QuizQuestion): QuizPaperGroup {
+  if (question.paper === 'paper1' || question.paper === 'paper2' || question.paper === 'classical') {
+    return question.paper;
+  }
+  return question.category.toLowerCase() === 'communities' ? 'paper2' : 'paper1';
+}
 
 export interface CategoryScore {
   correct: number;
@@ -26,6 +53,38 @@ export function getQuestionsForTopic(
     return questions;
   }
   return questions.filter((q) => q.category.toLowerCase() === topic.toLowerCase());
+}
+
+export function getQuestionsForTopicAndPaper(
+  questions: QuizQuestion[],
+  topic: QuizTopicFilter,
+  paper: QuizPaperFilter = 'all',
+): QuizQuestion[] {
+  const byTopic = getQuestionsForTopic(questions, topic);
+  if (paper === 'all') {
+    return byTopic;
+  }
+  return byTopic.filter((q) => getQuestionPaperGroup(q) === paper);
+}
+
+export interface TopicPaperOption {
+  id: QuizPaperGroup;
+  code: string;
+  label: string;
+  questionCount: number;
+}
+
+export function getPapersForTopic(
+  questions: QuizQuestion[],
+  topic: QuizCategory,
+): TopicPaperOption[] {
+  const topicQuestions = getQuestionsForTopic(questions, topic);
+  return QUIZ_PAPER_GROUPS.map((meta) => ({
+    id: meta.id,
+    code: meta.code,
+    label: meta.label,
+    questionCount: topicQuestions.filter((q) => getQuestionPaperGroup(q) === meta.id).length,
+  })).filter((entry) => entry.questionCount > 0);
 }
 
 export function getQuizCategories(questions: QuizQuestion[]): string[] {
@@ -89,10 +148,10 @@ export function computeQuizSummary(
 export function getCategoryStudyGuide(category: string): string {
   const normalized = category.trim().toLowerCase();
   if (normalized === 'basics') {
-    return 'Focus on clear communication, confidentiality, and verifying workspace rules before acting.';
+    return 'Focus on clear communication, clinical foundations, confidentiality, and core principles before acting.';
   }
   if (normalized === 'communities') {
-    return 'Focus on welcoming newcomers, constructive disagreement, shared norms, and respectful feedback.';
+    return 'Focus on community engagement, public health equity, shared norms, epidemiology, and respectful dialogue.';
   }
   return 'Read each scenario carefully, weigh practical impact, and apply core principles.';
 }
@@ -131,7 +190,7 @@ export function getSelectableQuizTracks(questions: QuizQuestion[]): QuizTrackOpt
         label: 'Basic Questions',
         paperTitle: 'Paper 1 · Basic Questions Paper',
         description:
-          'Core workspace guidelines, clear communication, confidentiality, and active listening.',
+          'Core principles, clinical foundations, guidelines, and communication accuracy.',
         questionCount: count,
       };
     }
@@ -143,7 +202,7 @@ export function getSelectableQuizTracks(questions: QuizQuestion[]): QuizTrackOpt
         label: 'Community Questions',
         paperTitle: 'Paper 2 · Community Questions Paper',
         description:
-          'Welcoming new members, constructive disagreement, shared norms, and peer feedback.',
+          'Community engagement, population health, shared norms, barriers, and peer standards.',
         questionCount: count,
       };
     }

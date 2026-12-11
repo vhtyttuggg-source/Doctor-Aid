@@ -1,8 +1,11 @@
 export type QuizCategory = 'basics' | 'communities' | (string & {});
+export type QuizPaperGroup = 'paper1' | 'paper2' | 'classical';
 
 export interface QuizQuestion {
   id: string;
   category: QuizCategory;
+  paper?: QuizPaperGroup;
+  questionNumber?: string;
   prompt: string;
   options: string[];
   correctIndex: number;
@@ -13,6 +16,7 @@ export const BASICS_COMMUNITIES_QUESTIONS: QuizQuestion[] = [
   {
     id: 'basics-1',
     category: 'basics',
+    paper: 'paper1',
     prompt: 'What is the best first step before participating in a new shared space or group?',
     options: [
       'Post multiple announcements immediately',
@@ -26,6 +30,7 @@ export const BASICS_COMMUNITIES_QUESTIONS: QuizQuestion[] = [
   {
     id: 'basics-2',
     category: 'basics',
+    paper: 'paper1',
     prompt: 'When sharing information with others, what makes a message easiest to act on?',
     options: [
       'Keeping the purpose clear, concise, and specific',
@@ -39,6 +44,7 @@ export const BASICS_COMMUNITIES_QUESTIONS: QuizQuestion[] = [
   {
     id: 'basics-3',
     category: 'basics',
+    paper: 'paper2',
     prompt: 'How should you handle private or sensitive details shared inside a verified group?',
     options: [
       'Forward screenshots publicly without asking',
@@ -52,6 +58,7 @@ export const BASICS_COMMUNITIES_QUESTIONS: QuizQuestion[] = [
   {
     id: 'basics-4',
     category: 'basics',
+    paper: 'paper2',
     prompt: 'What does active listening involve during a group discussion?',
     options: [
       'Interrupting as soon as you disagree',
@@ -65,6 +72,7 @@ export const BASICS_COMMUNITIES_QUESTIONS: QuizQuestion[] = [
   {
     id: 'basics-5',
     category: 'basics',
+    paper: 'classical',
     prompt: 'If you are unsure whether an action is permitted in a workspace, what should you do?',
     options: [
       'Proceed anyway and ask later',
@@ -78,6 +86,7 @@ export const BASICS_COMMUNITIES_QUESTIONS: QuizQuestion[] = [
   {
     id: 'comm-1',
     category: 'communities',
+    paper: 'paper1',
     prompt: 'What helps new members feel welcome in a community?',
     options: [
       'Expecting them to already know unwritten rules',
@@ -91,6 +100,7 @@ export const BASICS_COMMUNITIES_QUESTIONS: QuizQuestion[] = [
   {
     id: 'comm-2',
     category: 'communities',
+    paper: 'paper1',
     prompt: 'What is the most constructive way to handle a disagreement in a community thread?',
     options: [
       'Focus on ideas respectfully rather than attacking people',
@@ -104,6 +114,7 @@ export const BASICS_COMMUNITIES_QUESTIONS: QuizQuestion[] = [
   {
     id: 'comm-3',
     category: 'communities',
+    paper: 'paper2',
     prompt: 'Why do healthy communities rely on shared norms and transparent moderation?',
     options: [
       'To silence all differing viewpoints',
@@ -117,6 +128,7 @@ export const BASICS_COMMUNITIES_QUESTIONS: QuizQuestion[] = [
   {
     id: 'comm-4',
     category: 'communities',
+    paper: 'paper2',
     prompt: 'When giving feedback on another member’s work, what approach works best?',
     options: [
       'Vague criticism with no suggestions',
@@ -130,6 +142,7 @@ export const BASICS_COMMUNITIES_QUESTIONS: QuizQuestion[] = [
   {
     id: 'comm-5',
     category: 'communities',
+    paper: 'classical',
     prompt: 'What strengthens long-term community engagement most effectively?',
     options: [
       'One-way broadcasts with no member input',

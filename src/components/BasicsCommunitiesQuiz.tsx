@@ -39,10 +39,13 @@ import {
   getEffectivePaperTimer,
   type QuizConfig,
 } from '../utils/quizConfig';
+import type { QuizPaperGroup } from '../data/basicsCommunitiesQuiz';
 import {
   computeQuizSummary,
   getCategoryStudyGuide,
-  getQuestionsForTopic,
+  getPaperGroupLabel,
+  getPapersForTopic,
+  getQuestionsForTopicAndPaper,
   getSelectableQuizTracks,
   isAnswerCorrect,
 } from '../utils/quizEngine';
@@ -63,6 +66,7 @@ interface StoredBestScore {
 
 interface PersistedAttemptState {
   topic: string;
+  paperGroup: QuizPaperGroup;
   configUpdatedAt: string;
   startedAtMs: number;
   deadlineMs: number;
@@ -77,7 +81,14 @@ function getStatsStorageKey(uid: string): string {
   return `bookpage_quiz_stats_${uid}`;
 }
 
-function getAttemptStorageKey(uid: string, topicKey?: string | null): string {
+function getAttemptStorageKey(
+  uid: string,
+  topicKey?: string | null,
+  paperGroup?: QuizPaperGroup | null,
+): string {
+  if (topicKey && paperGroup) {
+    return `bookpage_quiz_attempt_${uid}_${topicKey}_${paperGroup}`;
+  }
   return topicKey ? `bookpage_quiz_attempt_${uid}_${topicKey}` : `bookpage_quiz_attempt_${uid}`;
 }
 
@@ -119,6 +130,7 @@ export function BasicsCommunitiesQuiz({
 
   const [hasStarted, setHasStarted] = useState(false);
   const [topic, setTopic] = useState<string | null>(null);
+  const [selectedPaper, setSelectedPaper] = useState<QuizPaperGroup>('paper1');
   const [currentIndex, setCurrentIndex] = useState(0);
   const [answers, setAnswers] = useState<Record<string, number>>({});
   const [showHint, setShowHint] = useState(false);
@@ -156,14 +168,33 @@ export function BasicsCommunitiesQuiz({
     [tracks, topic],
   );
 
+  const availablePapers = useMemo(
+    () => (topic ? getPapersForTopic(quizConfig.questions, topic) : []),
+    [quizConfig.questions, topic],
+  );
+
+  useEffect(() => {
+    if (availablePapers.length === 0) return;
+    if (!availablePapers.some((p) => p.id === selectedPaper)) {
+      setSelectedPaper(availablePapers[0].id);
+    }
+  }, [availablePapers, selectedPaper]);
+
+  const effectivePaper: QuizPaperGroup = useMemo(() => {
+    if (availablePapers.some((p) => p.id === selectedPaper)) {
+      return selectedPaper;
+    }
+    return availablePapers[0]?.id ?? 'paper1';
+  }, [availablePapers, selectedPaper]);
+
   const effectiveTimer = useMemo(
-    () => getEffectivePaperTimer(quizConfig, topic ?? 'basics'),
-    [quizConfig, topic],
+    () => getEffectivePaperTimer(quizConfig, effectivePaper, topic ?? 'basics'),
+    [quizConfig, effectivePaper, topic],
   );
 
   const questions = useMemo(
-    () => (topic ? getQuestionsForTopic(quizConfig.questions, topic) : []),
-    [quizConfig.questions, topic],
+    () => (topic ? getQuestionsForTopicAndPaper(quizConfig.questions, topic, effectivePaper) : []),
+    [quizConfig.questions, topic, effectivePaper],
   );
 
   const currentQuestion = questions[currentIndex];
@@ -281,12 +312,10 @@ export function BasicsCommunitiesQuiz({
         if (!attemptRestoredRef.current) {
           attemptRestoredRef.current = true;
           try {
-            const rawAttempt =
-              localStorage.getItem(getAttemptStorageKey(uid)) ||
-              localStorage.getItem(getAttemptStorageKey(uid, 'basics')) ||
-              localStorage.getItem(getAttemptStorageKey(uid, 'communities'));
+            const rawAttempt = localStorage.getItem(getAttemptStorageKey(uid));
             if (rawAttempt) {
               const saved = JSON.parse(rawAttempt) as PersistedAttemptState;
+              const restoredPaper: QuizPaperGroup = saved.paperGroup || 'paper1';
               if (
                 saved &&
                 saved.configUpdatedAt === loaded.updatedAt &&
@@ -294,10 +323,11 @@ export function BasicsCommunitiesQuiz({
                 saved.startedAtMs > 0 &&
                 saved.topic &&
                 saved.topic !== 'all' &&
-                getQuestionsForTopic(loaded.questions, saved.topic).length > 0
+                getQuestionsForTopicAndPaper(loaded.questions, saved.topic, restoredPaper).length > 0
               ) {
-                const paperTimer = getEffectivePaperTimer(loaded, saved.topic);
+                const paperTimer = getEffectivePaperTimer(loaded, restoredPaper, saved.topic);
                 setTopic(saved.topic);
+                setSelectedPaper(restoredPaper);
                 setAnswers(saved.answers || {});
                 setCurrentIndex(saved.currentIndex || 0);
                 setStartedAtMs(saved.startedAtMs);
@@ -309,9 +339,7 @@ export function BasicsCommunitiesQuiz({
                     ? saved.questionDeadlineMs || saved.deadlineMs
                     : saved.deadlineMs;
                 setSecondsLeft(
-                  paperTimer.timerEnabled
-                    ? computeRemainingSecondsFromDeadline(activeTargetDeadline)
-                    : paperTimer.timerSeconds,
+                  computeRemainingSecondsFromDeadline(activeTargetDeadline),
                 );
                 return;
               }
@@ -319,7 +347,7 @@ export function BasicsCommunitiesQuiz({
           } catch {
             // Ignore malformed local attempt state
           }
-          setSecondsLeft(getEffectivePaperTimer(loaded, 'basics').timerSeconds);
+          setSecondsLeft(getEffectivePaperTimer(loaded, 'paper1', 'basics').timerSeconds);
         }
       })
       .catch(() => {
@@ -387,9 +415,11 @@ export function BasicsCommunitiesQuiz({
     (patch: Partial<PersistedAttemptState>) => {
       if (!hasStarted && !patch.startedAtMs) return;
       const activeTopic = patch.topic ?? topic;
+      const activePaper = patch.paperGroup ?? effectivePaper;
       if (!activeTopic) return;
       const next: PersistedAttemptState = {
         topic: activeTopic,
+        paperGroup: activePaper,
         configUpdatedAt: quizConfig.updatedAt,
         startedAtMs,
         deadlineMs,
@@ -402,7 +432,7 @@ export function BasicsCommunitiesQuiz({
       };
       try {
         localStorage.setItem(getAttemptStorageKey(uid), JSON.stringify(next));
-        localStorage.setItem(getAttemptStorageKey(uid, activeTopic), JSON.stringify(next));
+        localStorage.setItem(getAttemptStorageKey(uid, activeTopic, activePaper), JSON.stringify(next));
       } catch {
         // Ignore storage quota errors
       }
@@ -410,6 +440,7 @@ export function BasicsCommunitiesQuiz({
     [
       hasStarted,
       topic,
+      effectivePaper,
       quizConfig.updatedAt,
       startedAtMs,
       deadlineMs,
@@ -430,7 +461,7 @@ export function BasicsCommunitiesQuiz({
       try {
         localStorage.removeItem(getAttemptStorageKey(uid));
         if (topic) {
-          localStorage.removeItem(getAttemptStorageKey(uid, topic));
+          localStorage.removeItem(getAttemptStorageKey(uid, topic, effectivePaper));
         }
       } catch {
         // Ignore storage error
@@ -469,6 +500,7 @@ export function BasicsCommunitiesQuiz({
       secondsLeft,
       summary.percentage,
       topic,
+      effectivePaper,
     ],
   );
 
@@ -787,12 +819,13 @@ export function BasicsCommunitiesQuiz({
 
     // Enforce existing paper timer deadline if user previously started this paper under the active config
     try {
-      const existingRaw = localStorage.getItem(getAttemptStorageKey(uid, topic));
+      const existingRaw = localStorage.getItem(getAttemptStorageKey(uid, topic, effectivePaper));
       if (existingRaw) {
         const existing = JSON.parse(existingRaw) as PersistedAttemptState;
         if (
           existing &&
           existing.topic === topic &&
+          existing.paperGroup === effectivePaper &&
           existing.configUpdatedAt === quizConfig.updatedAt &&
           !existing.isCompleted &&
           existing.startedAtMs > 0
@@ -801,9 +834,7 @@ export function BasicsCommunitiesQuiz({
             effectiveTimer.timerMode === 'per_question'
               ? existing.questionDeadlineMs || existing.deadlineMs
               : existing.deadlineMs;
-          const remaining = effectiveTimer.timerEnabled
-            ? computeRemainingSecondsFromDeadline(targetDeadline)
-            : effectiveTimer.timerSeconds;
+          const remaining = computeRemainingSecondsFromDeadline(targetDeadline);
 
           timeoutHandledRef.current = false;
           setCurrentIndex(Math.min(existing.currentIndex || 0, Math.max(0, questions.length - 1)));
@@ -816,6 +847,7 @@ export function BasicsCommunitiesQuiz({
           setQuestionDeadlineMs(existing.questionDeadlineMs || existing.deadlineMs);
           setSecondsLeft(remaining);
           setHasStarted(true);
+          persistAttemptState({ topic, paperGroup: effectivePaper });
           return;
         }
       }
@@ -839,6 +871,7 @@ export function BasicsCommunitiesQuiz({
 
     persistAttemptState({
       topic,
+      paperGroup: effectivePaper,
       startedAtMs: now,
       deadlineMs: initialDeadline,
       questionDeadlineMs: initialDeadline,
@@ -906,6 +939,7 @@ export function BasicsCommunitiesQuiz({
 
     persistAttemptState({
       topic,
+      paperGroup: effectivePaper,
       startedAtMs: now,
       deadlineMs: nextDeadline,
       questionDeadlineMs: nextDeadline,
@@ -998,13 +1032,13 @@ export function BasicsCommunitiesQuiz({
               <div className="lg:col-span-7 bg-white border border-neutral-200 rounded-xl p-6 space-y-5">
                 <div className="space-y-1.5">
                   <p className="text-xs font-medium text-neutral-500">
-                    Step 1 of 2 · Choose One Assessment Paper
+                    Step 1 of 2 · Choose One Category Track
                   </p>
                   <h1 className="text-xl font-semibold text-neutral-900 text-balance">
-                    Select Paper 1 (Basic) or Paper 2 (Community)
+                    Choose Basic Questions or Community Questions
                   </h1>
                   <p className="text-sm text-neutral-600 leading-relaxed">
-                    Basic Questions and Community Questions are administered as two separate papers with their own enforced timer law. Pick one paper to open its cover sheet.
+                    Select either Basic Questions or Community Questions — not both. Once selected, you can open Paper 1, Paper 2, or Classical with its enforced timer.
                   </p>
                 </div>
 
@@ -1016,12 +1050,17 @@ export function BasicsCommunitiesQuiz({
                       : track.id === 'basics'
                         ? BookOpen
                         : FileText;
-                    const paperTimer = getEffectivePaperTimer(quizConfig, track.id);
+                    const trackPapers = getPapersForTopic(quizConfig.questions, track.id);
                     return (
                       <button
                         key={track.id}
                         type="button"
-                        onClick={() => setTopic(track.id)}
+                        onClick={() => {
+                          setTopic(track.id);
+                          if (trackPapers[0]) {
+                            setSelectedPaper(trackPapers[0].id);
+                          }
+                        }}
                         className={`group text-left rounded-xl border overflow-hidden bg-white transition-colors flex flex-col justify-between cursor-pointer ${
                           isCommunity
                             ? 'border-emerald-300 hover:border-emerald-700'
@@ -1035,7 +1074,7 @@ export function BasicsCommunitiesQuiz({
                               : 'bg-slate-50 border-slate-200 text-slate-900'
                           }`}
                         >
-                          <span>{track.paperCode}</span>
+                          <span>{trackPapers.length} Papers</span>
                           <span className="font-mono tabular-nums font-medium">
                             {track.questionCount} Questions
                           </span>
@@ -1057,9 +1096,7 @@ export function BasicsCommunitiesQuiz({
                                 {track.label}
                               </h2>
                               <p className="text-xs text-neutral-600 font-mono tabular-nums">
-                                {paperTimer.timerEnabled
-                                  ? `${formatSecondsMMSS(paperTimer.timerSeconds)} · ${paperTimer.timerMode === 'per_question' ? 'Per Question Law' : 'Total Paper Law'}`
-                                  : 'Untimed Practice'}
+                                {trackPapers.map((p) => p.label).join(' · ')}
                               </p>
                             </div>
                             <p className="text-xs text-neutral-600 leading-relaxed">
@@ -1072,7 +1109,7 @@ export function BasicsCommunitiesQuiz({
                               isCommunity ? 'text-emerald-800' : 'text-slate-900'
                             }`}
                           >
-                            Open {track.paperCode}
+                            Select {track.label}
                             <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
                           </span>
                         </div>
@@ -1096,25 +1133,70 @@ export function BasicsCommunitiesQuiz({
                     className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-700 hover:text-neutral-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
-                    Choose Another Paper
+                    Switch Basic / Community
                   </button>
                   <span className="text-xs font-medium text-neutral-700 whitespace-nowrap truncate">
-                    {selectedTrack.paperCode} · {selectedTrack.label}
+                    {selectedTrack.label} · {getPaperGroupLabel(effectivePaper)}
                   </span>
                 </div>
 
                 <div className="p-6 space-y-5">
                   <div className="space-y-1.5">
                     <p className="text-xs font-medium text-neutral-500">
-                      Step 2 of 2 · Ready to Begin
+                      Step 2 of 2 · Choose Exam Paper &amp; Review Timer Law
                     </p>
                     <h1 className="text-2xl font-semibold text-neutral-900 text-balance">
-                      {selectedTrack.paperTitle}
+                      {selectedTrack.label} · {getPaperGroupLabel(effectivePaper)}
                     </h1>
                     <p className="text-sm text-neutral-600 leading-relaxed">
                       {selectedTrack.description}
                     </p>
                   </div>
+
+                  {availablePapers.length > 0 && (
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold text-neutral-800">
+                        Select Exam Paper ({selectedTrack.label})
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        {availablePapers.map((paperOpt) => {
+                          const pTimer = getEffectivePaperTimer(
+                            quizConfig,
+                            paperOpt.id,
+                            selectedTrack.id,
+                          );
+                          const isSelectedPaper = effectivePaper === paperOpt.id;
+                          return (
+                            <button
+                              key={paperOpt.id}
+                              type="button"
+                              onClick={() => setSelectedPaper(paperOpt.id)}
+                              className={`text-left rounded-xl border p-3 transition-colors cursor-pointer ${
+                                isSelectedPaper
+                                  ? 'border-neutral-900 bg-neutral-900 text-white'
+                                  : 'border-neutral-200 bg-neutral-50 text-neutral-900 hover:bg-neutral-100'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                                <span>{paperOpt.label}</span>
+                                <span className="font-mono tabular-nums">
+                                  {paperOpt.questionCount} Q
+                                </span>
+                              </div>
+                              <p
+                                className={`text-[11px] font-mono tabular-nums mt-1 ${
+                                  isSelectedPaper ? 'text-neutral-300' : 'text-neutral-500'
+                                }`}
+                              >
+                                {formatSecondsMMSS(pTimer.timerSeconds)}{' '}
+                                {pTimer.timerMode === 'per_question' ? '/ question' : 'total'}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-3 border border-neutral-200 rounded-xl divide-x divide-neutral-200 bg-neutral-50">
                     <div className="p-3.5">
@@ -1125,12 +1207,10 @@ export function BasicsCommunitiesQuiz({
                     </div>
                     <div className="p-3.5">
                       <p className="text-xs text-neutral-500">
-                        {selectedTrack.paperCode} Timer Law
+                        {getPaperGroupLabel(effectivePaper)} Timer Law
                       </p>
                       <p className="text-lg font-semibold font-mono tabular-nums text-neutral-900 mt-0.5">
-                        {effectiveTimer.timerEnabled
-                          ? formatSecondsMMSS(effectiveTimer.timerSeconds)
-                          : 'Untimed'}
+                        {formatSecondsMMSS(effectiveTimer.timerSeconds)}
                       </p>
                     </div>
                     <div className="p-3.5">
@@ -1151,19 +1231,17 @@ export function BasicsCommunitiesQuiz({
                     <ol className="space-y-1.5 text-xs text-neutral-600">
                       <li>
                         <span className="font-mono font-semibold text-neutral-800 mr-2">01.</span>
-                        This paper tests {selectedTrack.paperCode} ({selectedTrack.label.toLowerCase()}) only across {questions.length} questions.
+                        This session covers {getPaperGroupLabel(effectivePaper)} ({selectedTrack.label}) across {questions.length} questions.
                       </li>
                       <li>
                         <span className="font-mono font-semibold text-neutral-800 mr-2">02.</span>
-                        {effectiveTimer.timerEnabled
-                          ? effectiveTimer.timerMode === 'per_question'
-                            ? `Each question allows ${formatSecondsMMSS(effectiveTimer.timerSeconds)} and advances automatically at 00:00.`
-                            : `Once started, the ${formatSecondsMMSS(effectiveTimer.timerSeconds)} countdown runs continuously across refreshes and auto-submits at 00:00.`
-                          : 'Take your time reviewing each concept explanation after selecting your answer.'}
+                        {effectiveTimer.timerMode === 'per_question'
+                          ? `Forced Timer Law: each question allows ${formatSecondsMMSS(effectiveTimer.timerSeconds)} and advances automatically at 00:00.`
+                          : `Forced Timer Law: the ${formatSecondsMMSS(effectiveTimer.timerSeconds)} countdown runs strictly across refreshes and auto-submits at 00:00.`}
                       </li>
                       <li>
                         <span className="font-mono font-semibold text-neutral-800 mr-2">03.</span>
-                        Keep your camera enabled while taking this paper.
+                        Keep your camera active throughout the quiz session.
                       </li>
                     </ol>
                   </div>
@@ -1180,7 +1258,7 @@ export function BasicsCommunitiesQuiz({
                       <Play className="w-4 h-4" />
                     )}
                     {cameraReady
-                      ? `Start ${selectedTrack.paperCode} (${selectedTrack.label})`
+                      ? `Start ${getPaperGroupLabel(effectivePaper)} (${selectedTrack.label})`
                       : 'Allow Camera & Start Paper'}
                   </button>
                 </div>
@@ -1259,7 +1337,7 @@ export function BasicsCommunitiesQuiz({
                     ) : (
                       <BookOpen className="w-3.5 h-3.5 text-red-600" />
                     )}
-                    {selectedTrack?.paperTitle ?? currentQuestion.category}
+                    {selectedTrack?.label ?? currentQuestion.category} · {getPaperGroupLabel(effectivePaper)}
                   </span>
                   <span className="font-mono tabular-nums">
                     Question {currentIndex + 1} of {questions.length}
@@ -1383,8 +1461,8 @@ export function BasicsCommunitiesQuiz({
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-medium text-neutral-600 flex items-center gap-1.5">
                       <Clock className={`w-3.5 h-3.5 ${isTimerLow ? 'text-red-600' : 'text-neutral-500'}`} />
-                      {selectedTrack?.paperCode ?? 'Paper'} ·{' '}
-                      {effectiveTimer.timerMode === 'per_question' ? 'Question Timer Law' : 'Paper Timer Law'}
+                      {getPaperGroupLabel(effectivePaper)} ·{' '}
+                      {effectiveTimer.timerMode === 'per_question' ? 'Question Timer Law' : 'Forced Timer Law'}
                     </span>
                     <span className={`font-medium ${isTimerLow ? 'text-red-700' : 'text-neutral-500'}`}>
                       {isTimerLow ? 'Final Seconds' : 'Enforced'}

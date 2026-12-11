@@ -1,7 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BASICS_COMMUNITIES_QUESTIONS } from '../data/basicsCommunitiesQuiz';
 import {
+  classifyQuestionCategory,
   computeDeadlineMs,
   computeRemainingSecondsFromDeadline,
   DEFAULT_QUIZ_CONFIG,
@@ -11,13 +14,17 @@ import {
   isDeadlineExpired,
   parseAndClassifyQuizImportText,
   parseCategoryQuizImportText,
+  parseCombinedMultiPaperImportText,
+  parsePaperQuizImportText,
   parseQuizImportText,
   validateAndNormalizeQuizConfig,
 } from './quizConfig';
 import {
   computeQuizSummary,
   getCategoryStudyGuide,
+  getPapersForTopic,
   getQuestionsForTopic,
+  getQuestionsForTopicAndPaper,
   getSelectableQuizTracks,
   isAnswerCorrect,
 } from './quizEngine';
@@ -115,21 +122,26 @@ test('getCategoryStudyGuide provides educational guidance for quiz topics', () =
   assert.ok(getCategoryStudyGuide('custom').length > 10);
 });
 
-test('getSelectableQuizTracks returns Paper 1 Basic and Paper 2 Community without an All track', () => {
+test('getSelectableQuizTracks returns Basic and Community tracks with Paper 1, Paper 2, and Classical sub-papers', () => {
   const tracks = getSelectableQuizTracks(BASICS_COMMUNITIES_QUESTIONS);
   assert.equal(tracks.length, 2);
   assert.deepEqual(
     tracks.map((t) => t.id),
     ['basics', 'communities'],
   );
-  assert.equal(tracks[0].paperCode, 'Paper 1');
   assert.equal(tracks[0].label, 'Basic Questions');
-  assert.equal(tracks[0].paperTitle, 'Paper 1 · Basic Questions Paper');
   assert.equal(tracks[0].questionCount, 5);
-  assert.equal(tracks[1].paperCode, 'Paper 2');
   assert.equal(tracks[1].label, 'Community Questions');
-  assert.equal(tracks[1].paperTitle, 'Paper 2 · Community Questions Paper');
   assert.equal(tracks[1].questionCount, 5);
+
+  const basicsPapers = getPapersForTopic(BASICS_COMMUNITIES_QUESTIONS, 'basics');
+  assert.deepEqual(
+    basicsPapers.map((p) => p.id),
+    ['paper1', 'paper2', 'classical'],
+  );
+  assert.equal(getQuestionsForTopicAndPaper(BASICS_COMMUNITIES_QUESTIONS, 'basics', 'paper1').length, 2);
+  assert.equal(getQuestionsForTopicAndPaper(BASICS_COMMUNITIES_QUESTIONS, 'basics', 'paper2').length, 2);
+  assert.equal(getQuestionsForTopicAndPaper(BASICS_COMMUNITIES_QUESTIONS, 'basics', 'classical').length, 1);
 });
 
 test('parseCategoryQuizImportText scopes imported CSV and JSON questions to target category', () => {
@@ -199,19 +211,173 @@ test('supports uploading 260-question JSON files with flexible keys and classifi
   assert.equal(combinedExplicit.paper2Questions?.length, 120);
 });
 
-test('getEffectivePaperTimer returns independent enforced timers for Paper 1 and Paper 2', () => {
+test('recovers wrapped & truncated q4tm3vhs_b8ce8a98.json export, groups into Paper 1, Paper 2, Classical, and differentiates Basic vs Community', () => {
+  const fixturePath = path.resolve(process.cwd(), 'public/assets/aistudio/q4tm3vhs_b8ce8a98.json');
+  const rawJsonText = fs.readFileSync(fixturePath, 'utf8');
+
+  // 1. Direct upload into Classical paper with Auto-Differentiation
+  const classicalUpload = parsePaperQuizImportText(
+    rawJsonText,
+    'classical',
+    'auto',
+    'q4tm3vhs_b8ce8a98.json',
+  );
+  assert.equal(classicalUpload.valid, true);
+  assert.equal(classicalUpload.questions?.length, 59);
+  assert.ok(classicalUpload.warning?.includes('59'));
+  assert.ok(classicalUpload.questions?.every((q) => q.paper === 'classical'));
+  assert.ok((classicalUpload.basicsCount ?? 0) > 30);
+  assert.ok((classicalUpload.communitiesCount ?? 0) >= 10);
+
+  // Specific spot checks for domain differentiation
+  const threeDelaysQ = classicalUpload.questions?.find((q) =>
+    q.prompt.includes('Three Delays model'),
+  );
+  assert.equal(threeDelaysQ?.category, 'communities');
+  const uterusQ = classicalUpload.questions?.find((q) =>
+    q.prompt.includes('non-pregnant uterus'),
+  );
+  assert.equal(uterusQ?.category, 'basics');
+  assert.equal(
+    classifyQuestionCategory(
+      'In a rural community, the prevalence of hypertension among pregnant women is 8%.',
+      ['Option A', 'Option B'],
+    ),
+    'communities',
+  );
+
+  // 2. Combined 3-way paper upload into Paper 1, Paper 2, and Classical
+  const multiPaperUpload = parseCombinedMultiPaperImportText(
+    rawJsonText,
+    'auto',
+    'q4tm3vhs_b8ce8a98.json',
+  );
+  assert.equal(multiPaperUpload.valid, true);
+  assert.equal(multiPaperUpload.classificationMode, 'split_three_papers');
+  assert.equal(
+    (multiPaperUpload.paper1Questions?.length ?? 0) +
+      (multiPaperUpload.paper2Questions?.length ?? 0) +
+      (multiPaperUpload.classicalQuestions?.length ?? 0),
+    59,
+  );
+  assert.ok((multiPaperUpload.paper1Questions?.length ?? 0) >= 19);
+  assert.ok((multiPaperUpload.paper2Questions?.length ?? 0) >= 19);
+  assert.ok((multiPaperUpload.classicalQuestions?.length ?? 0) >= 19);
+  assert.ok(multiPaperUpload.paper1Questions?.every((q) => q.paper === 'paper1'));
+  assert.ok(multiPaperUpload.paper2Questions?.every((q) => q.paper === 'paper2'));
+  assert.ok(multiPaperUpload.classicalQuestions?.every((q) => q.paper === 'classical'));
+});
+
+test('getEffectivePaperTimer always enforces timers independently for Paper 1, Paper 2, and Classical', () => {
   const validation = validateAndNormalizeQuizConfig({
     ...DEFAULT_QUIZ_CONFIG,
+    timerEnabled: false,
     paperTimers: {
-      basics: { timerEnabled: true, timerMode: 'per_quiz', timerSeconds: 600 },
+      paper1: { timerEnabled: false, timerMode: 'per_quiz', timerSeconds: 600 },
+      paper2: { timerEnabled: true, timerMode: 'per_question', timerSeconds: 45 },
+      classical: { timerEnabled: false, timerMode: 'per_quiz', timerSeconds: 900 },
+      basics: { timerEnabled: false, timerMode: 'per_quiz', timerSeconds: 600 },
       communities: { timerEnabled: true, timerMode: 'per_question', timerSeconds: 45 },
     },
   });
   assert.equal(validation.valid, true);
   assert.ok(validation.config);
+  assert.equal(validation.config?.timerEnabled, true);
 
-  const p1Timer = getEffectivePaperTimer(validation.config!, 'basics');
-  const p2Timer = getEffectivePaperTimer(validation.config!, 'communities');
+  const p1Timer = getEffectivePaperTimer(validation.config!, 'paper1');
+  const p2Timer = getEffectivePaperTimer(validation.config!, 'paper2');
+  const clTimer = getEffectivePaperTimer(validation.config!, 'classical');
   assert.deepEqual(p1Timer, { timerEnabled: true, timerMode: 'per_quiz', timerSeconds: 600 });
   assert.deepEqual(p2Timer, { timerEnabled: true, timerMode: 'per_question', timerSeconds: 45 });
+  assert.deepEqual(clTimer, { timerEnabled: true, timerMode: 'per_quiz', timerSeconds: 900 });
 });
+
+test('Basic Paper 1 default upload keeps 100% of q4tm3vhs_b8ce8a98.json in basics and enforces strict validation', () => {
+  const fixturePath = path.resolve(process.cwd(), 'public/assets/aistudio/q4tm3vhs_b8ce8a98.json');
+  const rawJsonText = fs.readFileSync(fixturePath, 'utf8');
+
+  const basicPaper1Upload = parsePaperQuizImportText(
+    rawJsonText,
+    'paper1',
+    undefined,
+    'q4tm3vhs_b8ce8a98.json',
+  );
+  assert.equal(basicPaper1Upload.valid, true);
+  assert.equal(basicPaper1Upload.basicsCount, 59);
+  assert.equal(basicPaper1Upload.communitiesCount, 0);
+  assert.ok(basicPaper1Upload.questions?.every((q) => q.paper === 'paper1' && q.category === 'basics'));
+
+  // Strict conflict: explicit Community item inside Basic Paper 1 upload is rejected
+  const conflictingCommunityJson = JSON.stringify([
+    {
+      category: 'communities',
+      prompt: 'Which community outreach approach improves ANC attendance?',
+      options: ['Home visits with local leaders', 'No follow-up'],
+      correctIndex: 0,
+    },
+  ]);
+  const strictBasicReject = parsePaperQuizImportText(
+    conflictingCommunityJson,
+    'paper1',
+    'basics',
+    'mixed.json',
+  );
+  assert.equal(strictBasicReject.valid, false);
+  assert.ok(strictBasicReject.error?.includes('Strict validation failed'));
+
+  // Strict conflict: explicit Basic item inside Community Paper 2 upload is rejected
+  const conflictingBasicJson = JSON.stringify([
+    {
+      category: 'basics',
+      prompt: 'Normal hemoglobin range?',
+      options: ['11-16 g/dL', '2-4 g/dL'],
+      correctIndex: 0,
+    },
+  ]);
+  const strictCommunityReject = parsePaperQuizImportText(
+    conflictingBasicJson,
+    'paper2',
+    'communities',
+    'basics-in-p2.json',
+  );
+  assert.equal(strictCommunityReject.valid, false);
+  assert.ok(strictCommunityReject.error?.includes('Strict validation failed'));
+
+  // Strict conflict: unrecognized explicit category rejected in strict mode
+  const unrecognizedCatJson = JSON.stringify([
+    {
+      category: 'general_trivia',
+      prompt: 'Sample prompt?',
+      options: ['Option A', 'Option B'],
+      correctIndex: 0,
+    },
+  ]);
+  const unrecognizedReject = parsePaperQuizImportText(
+    unrecognizedCatJson,
+    'paper1',
+    'auto',
+    'bad-cat.json',
+  );
+  assert.equal(unrecognizedReject.valid, false);
+  assert.ok(unrecognizedReject.error?.includes('Strict validation failed'));
+
+  // BOM + markdown code fence + trailing comma + wrapped paper1 without false conflict + prefixed answer
+  const fencedWrappedJson = `\uFEFF\`\`\`json
+{
+  "paper1": [
+    {
+      "prompt": "Which letter format is supported?",
+      "options": {"1": "First", "2": "Second", "10": "Tenth"},
+      "correctAnswer": "(B)",
+    },
+  ]
+}
+\`\`\``;
+  const wrappedOk = parsePaperQuizImportText(fencedWrappedJson, 'paper1', 'communities', 'wrapped.json');
+  assert.equal(wrappedOk.valid, true);
+  assert.equal(wrappedOk.questions?.length, 1);
+  assert.equal(wrappedOk.questions?.[0].correctIndex, 1);
+  assert.equal(wrappedOk.questions?.[0].options[2], 'Tenth');
+  assert.equal(wrappedOk.communitiesCount, 1);
+});
+

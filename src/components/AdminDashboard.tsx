@@ -513,26 +513,34 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
           <div className="hidden lg:block bg-white border border-neutral-200 rounded-xl p-4 space-y-2.5 text-xs">
             <p className="font-semibold text-neutral-900">Active Quiz Status</p>
             <p className="text-neutral-600 truncate">{quizConfig.title}</p>
-            <div className="pt-2 border-t border-neutral-100 flex items-center justify-between text-neutral-500">
-              <span>Paper 1 · Basic</span>
-              <span className="font-mono tabular-nums font-semibold text-neutral-900">
-                {quizConfig.questions.filter((q) => q.category === 'basics').length} Q ·{' '}
-                {(quizConfig.paperTimers?.basics?.timerEnabled ?? quizConfig.timerEnabled)
-                  ? formatSecondsMMSS(
-                      quizConfig.paperTimers?.basics?.timerSeconds ?? quizConfig.timerSeconds,
-                    )
-                  : 'Off'}
-              </span>
+            <div className="pt-2 border-t border-neutral-100 space-y-1.5">
+              {(
+                [
+                  { id: 'paper1', label: 'Paper 1' },
+                  { id: 'paper2', label: 'Paper 2' },
+                  { id: 'classical', label: 'Classical' },
+                ] as const
+              ).map(({ id, label }) => {
+                const count = quizConfig.questions.filter(
+                  (q) => (q.paper ?? (q.category === 'communities' ? 'paper2' : 'paper1')) === id,
+                ).length;
+                const pt = quizConfig.paperTimers?.[id];
+                const secs = pt?.timerSeconds ?? quizConfig.timerSeconds;
+                return (
+                  <div key={id} className="flex items-center justify-between text-neutral-500">
+                    <span>{label}</span>
+                    <span className="font-mono tabular-nums font-semibold text-neutral-900">
+                      {count} Q · {formatSecondsMMSS(secs)}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
-            <div className="flex items-center justify-between text-neutral-500">
-              <span>Paper 2 · Community</span>
+            <div className="pt-2 border-t border-neutral-100 flex items-center justify-between text-neutral-500">
+              <span>Basic / Community</span>
               <span className="font-mono tabular-nums font-semibold text-neutral-900">
-                {quizConfig.questions.filter((q) => q.category === 'communities').length} Q ·{' '}
-                {(quizConfig.paperTimers?.communities?.timerEnabled ?? quizConfig.timerEnabled)
-                  ? formatSecondsMMSS(
-                      quizConfig.paperTimers?.communities?.timerSeconds ?? quizConfig.timerSeconds,
-                    )
-                  : 'Off'}
+                {quizConfig.questions.filter((q) => q.category !== 'communities').length} /{' '}
+                {quizConfig.questions.filter((q) => q.category === 'communities').length}
               </span>
             </div>
           </div>
