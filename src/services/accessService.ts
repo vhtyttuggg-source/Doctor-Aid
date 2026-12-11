@@ -852,6 +852,7 @@ export async function deleteAdminMedia(uid: string, filename: string): Promise<v
             timerEnabled: currentQuiz.timerEnabled,
             timerMode: currentQuiz.timerMode,
             timerSeconds: currentQuiz.timerSeconds,
+            paperTimers: currentQuiz.paperTimers,
             timerSoundUrl: null,
             questions: currentQuiz.questions,
           }).catch(() => {});

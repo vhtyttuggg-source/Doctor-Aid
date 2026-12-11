@@ -27,7 +27,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
       parsed = req.body;
     } else {
-      const raw = await readRawBody(req, 1024 * 1024);
+      const raw = await readRawBody(req, 5 * 1024 * 1024);
       parsed = JSON.parse(raw.toString('utf8'));
     }
   } catch {

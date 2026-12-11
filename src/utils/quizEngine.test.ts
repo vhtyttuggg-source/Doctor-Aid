@@ -6,8 +6,10 @@ import {
   computeRemainingSecondsFromDeadline,
   DEFAULT_QUIZ_CONFIG,
   formatSecondsMMSS,
+  getEffectivePaperTimer,
   isAllowedSoundUrl,
   isDeadlineExpired,
+  parseAndClassifyQuizImportText,
   parseCategoryQuizImportText,
   parseQuizImportText,
   validateAndNormalizeQuizConfig,
@@ -113,18 +115,20 @@ test('getCategoryStudyGuide provides educational guidance for quiz topics', () =
   assert.ok(getCategoryStudyGuide('custom').length > 10);
 });
 
-test('getSelectableQuizTracks returns separate Basic and Community tracks without an All track', () => {
+test('getSelectableQuizTracks returns Paper 1 Basic and Paper 2 Community without an All track', () => {
   const tracks = getSelectableQuizTracks(BASICS_COMMUNITIES_QUESTIONS);
   assert.equal(tracks.length, 2);
   assert.deepEqual(
     tracks.map((t) => t.id),
     ['basics', 'communities'],
   );
+  assert.equal(tracks[0].paperCode, 'Paper 1');
   assert.equal(tracks[0].label, 'Basic Questions');
-  assert.equal(tracks[0].paperTitle, 'Basic Questions Paper');
+  assert.equal(tracks[0].paperTitle, 'Paper 1 · Basic Questions Paper');
   assert.equal(tracks[0].questionCount, 5);
+  assert.equal(tracks[1].paperCode, 'Paper 2');
   assert.equal(tracks[1].label, 'Community Questions');
-  assert.equal(tracks[1].paperTitle, 'Community Questions Paper');
+  assert.equal(tracks[1].paperTitle, 'Paper 2 · Community Questions Paper');
   assert.equal(tracks[1].questionCount, 5);
 });
 
@@ -154,4 +158,60 @@ test('parseCategoryQuizImportText scopes imported CSV and JSON questions to targ
   assert.equal(communityResult.valid, true);
   assert.equal(communityResult.questions?.length, 1);
   assert.equal(communityResult.questions?.[0].category, 'communities');
+});
+
+test('supports uploading 260-question JSON files with flexible keys and classifies into Paper 1 and Paper 2', () => {
+  const bank260 = Array.from({ length: 260 }, (_, idx) => ({
+    id: idx + 1,
+    question: `Clinical & foundational scenario #${idx + 1}`,
+    choices: ['Choice A', 'Choice B', 'Choice C', 'Choice D'],
+    correctAnswer: idx % 2 === 0 ? 'B' : 'Choice C',
+    rationale: `Explanation for item ${idx + 1}`,
+  }));
+
+  const paper1Import = parseCategoryQuizImportText(
+    JSON.stringify({ data: bank260 }),
+    'basics',
+    'upload-260.json',
+  );
+  assert.equal(paper1Import.valid, true);
+  assert.equal(paper1Import.questions?.length, 260);
+  assert.equal(paper1Import.questions?.[0].correctIndex, 1);
+  assert.equal(paper1Import.questions?.[1].correctIndex, 2);
+  assert.ok(paper1Import.questions?.every((q) => q.category === 'basics'));
+
+  const combinedSplit = parseAndClassifyQuizImportText(JSON.stringify(bank260), 'combined-260.json');
+  assert.equal(combinedSplit.valid, true);
+  assert.equal(combinedSplit.classificationMode, 'split_halves');
+  assert.equal(combinedSplit.paper1Questions?.length, 130);
+  assert.equal(combinedSplit.paper2Questions?.length, 130);
+  assert.ok(combinedSplit.paper1Questions?.every((q) => q.category === 'basics'));
+  assert.ok(combinedSplit.paper2Questions?.every((q) => q.category === 'communities'));
+
+  const explicitPaperJson = JSON.stringify({
+    paper1: bank260.slice(0, 140),
+    paper2: bank260.slice(140),
+  });
+  const combinedExplicit = parseAndClassifyQuizImportText(explicitPaperJson, 'papers.json');
+  assert.equal(combinedExplicit.valid, true);
+  assert.equal(combinedExplicit.classificationMode, 'explicit_labels');
+  assert.equal(combinedExplicit.paper1Questions?.length, 140);
+  assert.equal(combinedExplicit.paper2Questions?.length, 120);
+});
+
+test('getEffectivePaperTimer returns independent enforced timers for Paper 1 and Paper 2', () => {
+  const validation = validateAndNormalizeQuizConfig({
+    ...DEFAULT_QUIZ_CONFIG,
+    paperTimers: {
+      basics: { timerEnabled: true, timerMode: 'per_quiz', timerSeconds: 600 },
+      communities: { timerEnabled: true, timerMode: 'per_question', timerSeconds: 45 },
+    },
+  });
+  assert.equal(validation.valid, true);
+  assert.ok(validation.config);
+
+  const p1Timer = getEffectivePaperTimer(validation.config!, 'basics');
+  const p2Timer = getEffectivePaperTimer(validation.config!, 'communities');
+  assert.deepEqual(p1Timer, { timerEnabled: true, timerMode: 'per_quiz', timerSeconds: 600 });
+  assert.deepEqual(p2Timer, { timerEnabled: true, timerMode: 'per_question', timerSeconds: 45 });
 });

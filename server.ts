@@ -415,7 +415,7 @@ async function startServer() {
     '/api/admin/quiz',
     requireAuth,
     requireAdmin,
-    express.json({ limit: '1mb' }),
+    express.json({ limit: '5mb' }),
     async (req: AuthRequest, res: Response) => {
       const validation = validateAndNormalizeQuizConfig(req.body);
       if (!validation.valid || !validation.config) {

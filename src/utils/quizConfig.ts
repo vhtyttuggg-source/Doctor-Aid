@@ -2,12 +2,22 @@ import { BASICS_COMMUNITIES_QUESTIONS, type QuizQuestion } from '../data/basicsC
 
 export type QuizTimerMode = 'per_quiz' | 'per_question';
 
+export interface PaperTimerSettings {
+  timerEnabled: boolean;
+  timerMode: QuizTimerMode;
+  timerSeconds: number;
+}
+
 export interface QuizConfig {
   title: string;
   description: string;
   timerEnabled: boolean;
   timerMode: QuizTimerMode;
   timerSeconds: number;
+  paperTimers?: {
+    basics?: PaperTimerSettings;
+    communities?: PaperTimerSettings;
+  };
   timerSoundUrl: string | null;
   questions: QuizQuestion[];
   updatedAt: string;
@@ -15,7 +25,7 @@ export interface QuizConfig {
 
 export const MIN_TIMER_SECONDS = 5;
 export const MAX_TIMER_SECONDS = 7200;
-export const MAX_QUIZ_QUESTIONS = 100;
+export const MAX_QUIZ_QUESTIONS = 2000;
 
 export const DEFAULT_QUIZ_CONFIG: QuizConfig = {
   title: 'Basics & Communities Quiz',
@@ -23,10 +33,86 @@ export const DEFAULT_QUIZ_CONFIG: QuizConfig = {
   timerEnabled: true,
   timerMode: 'per_quiz',
   timerSeconds: 300,
+  paperTimers: {
+    basics: {
+      timerEnabled: true,
+      timerMode: 'per_quiz',
+      timerSeconds: 300,
+    },
+    communities: {
+      timerEnabled: true,
+      timerMode: 'per_quiz',
+      timerSeconds: 300,
+    },
+  },
   timerSoundUrl: null,
   questions: BASICS_COMMUNITIES_QUESTIONS,
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
+
+export function getEffectivePaperTimer(config: QuizConfig, topic: string): PaperTimerSettings {
+  const normalized = normalizePaperCategory(topic);
+  const specific =
+    normalized === 'communities' ? config.paperTimers?.communities : config.paperTimers?.basics;
+
+  if (specific) {
+    return {
+      timerEnabled: Boolean(specific.timerEnabled),
+      timerMode: specific.timerMode === 'per_question' ? 'per_question' : 'per_quiz',
+      timerSeconds: Math.max(
+        MIN_TIMER_SECONDS,
+        Math.min(MAX_TIMER_SECONDS, Math.round(Number(specific.timerSeconds) || config.timerSeconds || 300)),
+      ),
+    };
+  }
+
+  return {
+    timerEnabled: Boolean(config.timerEnabled),
+    timerMode: config.timerMode === 'per_question' ? 'per_question' : 'per_quiz',
+    timerSeconds: Math.max(
+      MIN_TIMER_SECONDS,
+      Math.min(MAX_TIMER_SECONDS, Math.round(Number(config.timerSeconds) || 300)),
+    ),
+  };
+}
+
+export function normalizePaperCategory(rawCategory: unknown): 'basics' | 'communities' | string {
+  if (typeof rawCategory === 'number') {
+    if (rawCategory === 2) return 'communities';
+    return 'basics';
+  }
+  if (typeof rawCategory !== 'string') return 'basics';
+  const cleaned = rawCategory.trim().toLowerCase();
+  if (
+    cleaned === 'basics' ||
+    cleaned === 'basic' ||
+    cleaned === 'basic questions' ||
+    cleaned === 'paper1' ||
+    cleaned === 'paper 1' ||
+    cleaned === 'paper_1' ||
+    cleaned === 'paper-1' ||
+    cleaned === 'paper one' ||
+    cleaned === 'p1' ||
+    cleaned === '1'
+  ) {
+    return 'basics';
+  }
+  if (
+    cleaned === 'communities' ||
+    cleaned === 'community' ||
+    cleaned === 'community questions' ||
+    cleaned === 'paper2' ||
+    cleaned === 'paper 2' ||
+    cleaned === 'paper_2' ||
+    cleaned === 'paper-2' ||
+    cleaned === 'paper two' ||
+    cleaned === 'p2' ||
+    cleaned === '2'
+  ) {
+    return 'communities';
+  }
+  return cleaned.replace(/[^a-z0-9_-]/g, '').slice(0, 40) || 'basics';
+}
 
 export function computeDeadlineMs(startedAtMs: number, timerSeconds: number): number {
   const clamped = Math.max(MIN_TIMER_SECONDS, Math.min(MAX_TIMER_SECONDS, Math.floor(timerSeconds)));
@@ -61,6 +147,142 @@ export function isAllowedSoundUrl(url: unknown): boolean {
   return /^\/api\/media\/sounds\/sound_[a-zA-Z0-9_-]+\.(mp3|wav|ogg|webm|mp4|m4a|aac)$/.test(url);
 }
 
+function extractFlexibleOptions(q: Record<string, unknown>): string[] | null {
+  const rawOptionsCandidate =
+    q.options ?? q.choices ?? q.answers ?? q.alternatives ?? q.answerOptions;
+
+  if (Array.isArray(rawOptionsCandidate)) {
+    const mapped = rawOptionsCandidate
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          const textVal = obj.text ?? obj.label ?? obj.value ?? obj.option ?? obj.content;
+          return typeof textVal === 'string' ? textVal.trim() : '';
+        }
+        return item === null || item === undefined ? '' : String(item).trim();
+      })
+      .filter((opt) => opt.length > 0);
+    return mapped;
+  }
+
+  if (rawOptionsCandidate && typeof rawOptionsCandidate === 'object') {
+    const obj = rawOptionsCandidate as Record<string, unknown>;
+    const entries = Object.entries(obj)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([, val]) => (typeof val === 'string' ? val.trim() : String(val ?? '').trim()))
+      .filter((opt) => opt.length > 0);
+    if (entries.length >= 2) {
+      return entries;
+    }
+  }
+
+  const keySets = [
+    ['option1', 'option2', 'option3', 'option4', 'option5', 'option6'],
+    ['optionA', 'optionB', 'optionC', 'optionD', 'optionE', 'optionF'],
+    ['option_a', 'option_b', 'option_c', 'option_d', 'option_e', 'option_f'],
+    ['a', 'b', 'c', 'd', 'e', 'f'],
+    ['A', 'B', 'C', 'D', 'E', 'F'],
+  ];
+  for (const keys of keySets) {
+    const collected = keys
+      .map((k) => q[k])
+      .filter((val): val is string => typeof val === 'string' && val.trim().length > 0)
+      .map((s) => s.trim());
+    if (collected.length >= 2) {
+      return collected;
+    }
+  }
+
+  return null;
+}
+
+function resolveFlexibleCorrectIndex(q: Record<string, unknown>, options: string[]): number {
+  const rawCandidate =
+    q.correctIndex ??
+    q.correct_index ??
+    q.answerIndex ??
+    q.answer_index ??
+    q.correctAnswer ??
+    q.correct_answer ??
+    q.correctOption ??
+    q.correct_option ??
+    q.correct ??
+    q.answer ??
+    q.ans;
+
+  if (typeof rawCandidate === 'number' && Number.isInteger(rawCandidate)) {
+    return rawCandidate;
+  }
+
+  if (typeof rawCandidate === 'string') {
+    const trimmed = rawCandidate.trim();
+    if (/^\d+$/.test(trimmed)) {
+      return Number.parseInt(trimmed, 10);
+    }
+    const letterMatch = /^(?:option\s*)?([a-h])[\).\s]*$/i.exec(trimmed);
+    if (letterMatch) {
+      return letterMatch[1].toUpperCase().charCodeAt(0) - 65;
+    }
+    const exactMatchIdx = options.findIndex(
+      (opt) => opt.trim().toLowerCase() === trimmed.toLowerCase(),
+    );
+    if (exactMatchIdx >= 0) {
+      return exactMatchIdx;
+    }
+  }
+
+  // Fallback: check object-form options with isCorrect flag
+  const rawOptionsCandidate = q.options ?? q.choices ?? q.answers;
+  if (Array.isArray(rawOptionsCandidate)) {
+    const flagIdx = rawOptionsCandidate.findIndex(
+      (item) =>
+        item &&
+        typeof item === 'object' &&
+        Boolean((item as Record<string, unknown>).isCorrect ?? (item as Record<string, unknown>).correct),
+    );
+    if (flagIdx >= 0) {
+      return flagIdx;
+    }
+  }
+
+  return -1;
+}
+
+function normalizePaperTimerInput(
+  raw: unknown,
+  fallback: PaperTimerSettings,
+): { valid: boolean; error?: string; settings?: PaperTimerSettings } {
+  if (raw === undefined || raw === null) {
+    return { valid: true, settings: fallback };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { valid: false, error: 'Paper timer settings must be an object.' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const timerEnabled = obj.timerEnabled !== undefined ? Boolean(obj.timerEnabled) : fallback.timerEnabled;
+  const timerMode: QuizTimerMode = obj.timerMode === 'per_question' ? 'per_question' : 'per_quiz';
+  const parsedSeconds = Number(obj.timerSeconds ?? fallback.timerSeconds);
+  if (
+    !Number.isFinite(parsedSeconds) ||
+    parsedSeconds < MIN_TIMER_SECONDS ||
+    parsedSeconds > MAX_TIMER_SECONDS
+  ) {
+    return {
+      valid: false,
+      error: `Timer duration must be between ${MIN_TIMER_SECONDS} and ${MAX_TIMER_SECONDS} seconds.`,
+    };
+  }
+  return {
+    valid: true,
+    settings: {
+      timerEnabled,
+      timerMode,
+      timerSeconds: Math.round(parsedSeconds),
+    },
+  };
+}
+
 export function validateAndNormalizeQuizConfig(input: unknown): {
   valid: boolean;
   error: string | null;
@@ -92,9 +314,33 @@ export function validateAndNormalizeQuizConfig(input: unknown): {
     };
   }
 
-  const timerSoundUrlRaw = typeof raw.timerSoundUrl === 'string' && raw.timerSoundUrl.trim()
-    ? raw.timerSoundUrl.trim()
-    : null;
+  const defaultTimer: PaperTimerSettings = {
+    timerEnabled,
+    timerMode,
+    timerSeconds: Math.round(parsedSeconds),
+  };
+
+  let paperTimers: QuizConfig['paperTimers'];
+  if (raw.paperTimers && typeof raw.paperTimers === 'object' && !Array.isArray(raw.paperTimers)) {
+    const pt = raw.paperTimers as Record<string, unknown>;
+    const basicsCheck = normalizePaperTimerInput(pt.basics, defaultTimer);
+    if (!basicsCheck.valid || !basicsCheck.settings) {
+      return { valid: false, error: basicsCheck.error || 'Invalid Paper 1 timer settings.' };
+    }
+    const communitiesCheck = normalizePaperTimerInput(pt.communities, defaultTimer);
+    if (!communitiesCheck.valid || !communitiesCheck.settings) {
+      return { valid: false, error: communitiesCheck.error || 'Invalid Paper 2 timer settings.' };
+    }
+    paperTimers = {
+      basics: basicsCheck.settings,
+      communities: communitiesCheck.settings,
+    };
+  }
+
+  const timerSoundUrlRaw =
+    typeof raw.timerSoundUrl === 'string' && raw.timerSoundUrl.trim()
+      ? raw.timerSoundUrl.trim()
+      : null;
   if (!isAllowedSoundUrl(timerSoundUrlRaw)) {
     return { valid: false, error: 'Invalid timer sound URL.' };
   }
@@ -115,40 +361,48 @@ export function validateAndNormalizeQuizConfig(input: unknown): {
       return { valid: false, error: `Question ${i + 1} is invalid.` };
     }
     const q = qRaw as Record<string, unknown>;
-    const prompt = typeof q.prompt === 'string' ? q.prompt.trim() : '';
-    if (!prompt || prompt.length > 500) {
-      return { valid: false, error: `Question ${i + 1} must have a prompt (1–500 characters).` };
+    const rawPrompt = q.prompt ?? q.question ?? q.stem ?? q.text ?? q.title ?? q.q;
+    const prompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : '';
+    if (!prompt || prompt.length > 4000) {
+      return { valid: false, error: `Question ${i + 1} must have a prompt (1–4000 characters).` };
     }
 
-    const rawCategory = typeof q.category === 'string' ? q.category.trim().toLowerCase() : 'basics';
-    const category = rawCategory.replace(/[^a-z0-9_-]/g, '').slice(0, 40) || 'basics';
+    const rawCategoryInput = q.category ?? q.paper ?? q.section ?? q.topic ?? q.group ?? q.type;
+    const category = normalizePaperCategory(rawCategoryInput);
 
-    if (!Array.isArray(q.options) || q.options.length < 2 || q.options.length > 6) {
-      return { valid: false, error: `Question ${i + 1} must have between 2 and 6 answer options.` };
+    const extractedOptions = extractFlexibleOptions(q);
+    if (!extractedOptions || extractedOptions.length < 2 || extractedOptions.length > 8) {
+      return {
+        valid: false,
+        error: `Question ${i + 1} must have between 2 and 8 answer options.`,
+      };
     }
+
     const options: string[] = [];
-    for (let optIdx = 0; optIdx < q.options.length; optIdx++) {
-      const opt = typeof q.options[optIdx] === 'string' ? (q.options[optIdx] as string).trim() : '';
-      if (!opt || opt.length > 250) {
+    for (let optIdx = 0; optIdx < extractedOptions.length; optIdx++) {
+      const opt = extractedOptions[optIdx];
+      if (!opt || opt.length > 1000) {
         return {
           valid: false,
-          error: `Question ${i + 1}, option ${optIdx + 1} must be 1–250 characters.`,
+          error: `Question ${i + 1}, option ${optIdx + 1} must be 1–1000 characters.`,
         };
       }
       options.push(opt);
     }
 
-    const correctIndex = Number(q.correctIndex);
+    const correctIndex = resolveFlexibleCorrectIndex(q, options);
     if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex >= options.length) {
       return {
         valid: false,
-        error: `Question ${i + 1} has an invalid correct answer index.`,
+        error: `Question ${i + 1} has an invalid or missing correct answer.`,
       };
     }
 
+    const rawExplanation =
+      q.explanation ?? q.rationale ?? q.reason ?? q.feedback ?? q.note ?? q.solution;
     const explanation =
-      typeof q.explanation === 'string' && q.explanation.trim()
-        ? q.explanation.trim().slice(0, 500)
+      typeof rawExplanation === 'string' && rawExplanation.trim()
+        ? rawExplanation.trim().slice(0, 2000)
         : 'Review this answer with your administrator.';
 
     let id =
@@ -178,7 +432,8 @@ export function validateAndNormalizeQuizConfig(input: unknown): {
       description,
       timerEnabled,
       timerMode,
-      timerSeconds: Math.round(parsedSeconds),
+      timerSeconds: defaultTimer.timerSeconds,
+      paperTimers,
       timerSoundUrl: timerSoundUrlRaw,
       questions: normalizedQuestions,
       updatedAt: new Date().toISOString(),
@@ -211,6 +466,75 @@ function splitCsvLine(line: string): string[] {
   return fields;
 }
 
+function extractQuestionsFromJsonObject(obj: Record<string, unknown>): {
+  questions: unknown[] | null;
+  hasExplicitPaperKeys: boolean;
+} {
+  if (Array.isArray(obj.questions)) {
+    return { questions: obj.questions, hasExplicitPaperKeys: false };
+  }
+  if (Array.isArray(obj.items)) {
+    return { questions: obj.items, hasExplicitPaperKeys: false };
+  }
+  if (Array.isArray(obj.data)) {
+    return { questions: obj.data, hasExplicitPaperKeys: false };
+  }
+  if (Array.isArray(obj.quiz)) {
+    return { questions: obj.quiz, hasExplicitPaperKeys: false };
+  }
+  if (Array.isArray(obj.records)) {
+    return { questions: obj.records, hasExplicitPaperKeys: false };
+  }
+  if (Array.isArray(obj.bank)) {
+    return { questions: obj.bank, hasExplicitPaperKeys: false };
+  }
+
+  const p1Raw = obj.paper1 ?? obj.paperOne ?? obj.paper_1 ?? obj.basics ?? obj.basic;
+  const p2Raw = obj.paper2 ?? obj.paperTwo ?? obj.paper_2 ?? obj.communities ?? obj.community;
+
+  if (Array.isArray(p1Raw) || Array.isArray(p2Raw)) {
+    const combined: unknown[] = [];
+    if (Array.isArray(p1Raw)) {
+      for (const item of p1Raw) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          combined.push({ ...(item as Record<string, unknown>), category: 'basics' });
+        }
+      }
+    }
+    if (Array.isArray(p2Raw)) {
+      for (const item of p2Raw) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          combined.push({ ...(item as Record<string, unknown>), category: 'communities' });
+        }
+      }
+    }
+    return { questions: combined, hasExplicitPaperKeys: true };
+  }
+
+  // Fallback: merge any array properties whose elements look like question objects
+  const dynamicEntries = Object.entries(obj).filter(([, val]) => Array.isArray(val));
+  if (dynamicEntries.length > 0) {
+    const combined: unknown[] = [];
+    for (const [key, arr] of dynamicEntries) {
+      const mappedCat = normalizePaperCategory(key);
+      for (const item of arr as unknown[]) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const rec = item as Record<string, unknown>;
+          combined.push({
+            ...rec,
+            category: rec.category ?? rec.paper ?? rec.section ?? mappedCat,
+          });
+        }
+      }
+    }
+    if (combined.length > 0) {
+      return { questions: combined, hasExplicitPaperKeys: dynamicEntries.length > 1 };
+    }
+  }
+
+  return { questions: null, hasExplicitPaperKeys: false };
+}
+
 export function parseQuizImportText(
   content: string,
   filename = 'quiz.json',
@@ -231,7 +555,8 @@ export function parseQuizImportText(
     return { valid: false, error: 'Uploaded file is empty.' };
   }
 
-  const isCsv = filename.toLowerCase().endsWith('.csv') || (!trimmed.startsWith('{') && !trimmed.startsWith('['));
+  const isCsv =
+    filename.toLowerCase().endsWith('.csv') || (!trimmed.startsWith('{') && !trimmed.startsWith('['));
 
   if (!isCsv) {
     let parsed: unknown;
@@ -254,14 +579,15 @@ export function parseQuizImportText(
 
     if (parsed && typeof parsed === 'object') {
       const obj = parsed as Record<string, unknown>;
+      const extracted = extractQuestionsFromJsonObject(obj);
       const candidate = {
         title: typeof obj.title === 'string' && obj.title.trim() ? obj.title : DEFAULT_QUIZ_CONFIG.title,
         description:
           typeof obj.description === 'string' ? obj.description : DEFAULT_QUIZ_CONFIG.description,
-        timerEnabled: obj.timerEnabled !== undefined ? Boolean(obj.timerEnabled) : false,
+        timerEnabled: obj.timerEnabled !== undefined ? Boolean(obj.timerEnabled) : true,
         timerMode: obj.timerMode === 'per_question' ? 'per_question' : 'per_quiz',
         timerSeconds: obj.timerSeconds !== undefined ? Number(obj.timerSeconds) : 300,
-        questions: obj.questions,
+        questions: extracted.questions,
       };
       const check = validateAndNormalizeQuizConfig(candidate);
       if (!check.valid || !check.config) {
@@ -312,7 +638,6 @@ export function parseQuizImportText(
     }
 
     const [rawCategory, rawPrompt, opt1, opt2, opt3, opt4, rawCorrect, rawExplanation] = cols;
-    // Support either 4-option rows (8 cols) or 2-3 option rows where correctIndex sits at col 4/5
     let options: string[];
     let correctStr: string;
     let explanation: string;
@@ -382,7 +707,7 @@ export function parseCategoryQuizImportText(
       return { valid: false, error: 'CSV file contains no rows.' };
     }
     const headerCols = splitCsvLine(lines[0]).map((c) => c.toLowerCase());
-    const hasCategoryCol = headerCols[0] === 'category';
+    const hasCategoryCol = headerCols[0] === 'category' || headerCols[0] === 'paper';
     const looksLikePromptHeader =
       headerCols[0] === 'prompt' || headerCols[0] === 'question';
 
@@ -391,8 +716,7 @@ export function parseCategoryQuizImportText(
         .map((line, idx) => (idx === 0 ? `category,${line}` : `${targetCategory},${line}`))
         .join('\n');
     } else if (!looksLikePromptHeader && !hasCategoryCol) {
-      // Headerless CSV: check whether first column is already a category ('basics'/'communities')
-      const firstToken = (headerCols[0] || '').trim();
+      const firstToken = normalizePaperCategory(headerCols[0] || '');
       if (firstToken !== 'basics' && firstToken !== 'communities') {
         normalizedContent = lines.map((line) => `${targetCategory},${line}`).join('\n');
       }
@@ -415,6 +739,106 @@ export function parseCategoryQuizImportText(
     valid: true,
     error: null,
     questions: scopedQuestions,
+  };
+}
+
+export function parseAndClassifyQuizImportText(
+  content: string,
+  filename = 'questions.json',
+): {
+  valid: boolean;
+  error: string | null;
+  paper1Questions?: QuizQuestion[];
+  paper2Questions?: QuizQuestion[];
+  classificationMode?: 'explicit_labels' | 'split_halves';
+} {
+  const parsed = parseQuizImportText(content, filename);
+  if (!parsed.valid || !parsed.partial) {
+    return { valid: false, error: parsed.error || 'Invalid quiz questions file.' };
+  }
+
+  const allQuestions = parsed.partial.questions;
+  const hasAnyCommunities = allQuestions.some((q) => q.category === 'communities');
+  const hasAnyExplicitNonDefault = allQuestions.some(
+    (q) => q.category === 'communities' || q.category !== 'basics',
+  );
+
+  // Also check raw JSON for explicit category/paper keys before defaulting to 'basics'
+  let rawExplicitCount = 0;
+  const trimmed = content.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const rawJson = JSON.parse(trimmed) as unknown;
+      const rawArray = Array.isArray(rawJson)
+        ? rawJson
+        : rawJson && typeof rawJson === 'object'
+          ? extractQuestionsFromJsonObject(rawJson as Record<string, unknown>).questions
+          : null;
+      if (Array.isArray(rawArray)) {
+        rawExplicitCount = rawArray.filter((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+          const rec = item as Record<string, unknown>;
+          return Boolean(rec.category ?? rec.paper ?? rec.section ?? rec.topic ?? rec.group);
+        }).length;
+      }
+    } catch {
+      // Already parsed above
+    }
+  } else {
+    rawExplicitCount = hasAnyExplicitNonDefault ? allQuestions.length : 0;
+  }
+
+  const batchSeed = Date.now().toString(36);
+  const useExplicitLabels = hasAnyCommunities || (rawExplicitCount > 0 && hasAnyExplicitNonDefault);
+
+  if (useExplicitLabels) {
+    const paper1Questions: QuizQuestion[] = [];
+    const paper2Questions: QuizQuestion[] = [];
+
+    allQuestions.forEach((q, idx) => {
+      if (q.category === 'communities') {
+        paper2Questions.push({
+          ...q,
+          id: `communities-${batchSeed}-${idx + 1}`,
+          category: 'communities',
+        });
+      } else {
+        paper1Questions.push({
+          ...q,
+          id: `basics-${batchSeed}-${idx + 1}`,
+          category: 'basics',
+        });
+      }
+    });
+
+    return {
+      valid: true,
+      error: null,
+      paper1Questions,
+      paper2Questions,
+      classificationMode: 'explicit_labels',
+    };
+  }
+
+  // Group first half into Paper 1 (Basic Questions) and second half into Paper 2 (Community Questions)
+  const splitIdx = Math.ceil(allQuestions.length / 2);
+  const paper1Questions: QuizQuestion[] = allQuestions.slice(0, splitIdx).map((q, idx) => ({
+    ...q,
+    id: `basics-${batchSeed}-${idx + 1}`,
+    category: 'basics',
+  }));
+  const paper2Questions: QuizQuestion[] = allQuestions.slice(splitIdx).map((q, idx) => ({
+    ...q,
+    id: `communities-${batchSeed}-${idx + 1}`,
+    category: 'communities',
+  }));
+
+  return {
+    valid: true,
+    error: null,
+    paper1Questions,
+    paper2Questions,
+    classificationMode: 'split_halves',
   };
 }
 

@@ -309,6 +309,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
       timerEnabled: quizConfig.timerEnabled,
       timerMode: quizConfig.timerMode,
       timerSeconds: quizConfig.timerSeconds,
+      paperTimers: quizConfig.paperTimers,
       timerSoundUrl: soundUrl,
       questions: quizConfig.questions,
     });
@@ -513,17 +514,24 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
             <p className="font-semibold text-neutral-900">Active Quiz Status</p>
             <p className="text-neutral-600 truncate">{quizConfig.title}</p>
             <div className="pt-2 border-t border-neutral-100 flex items-center justify-between text-neutral-500">
-              <span>Basic / Community</span>
+              <span>Paper 1 · Basic</span>
               <span className="font-mono tabular-nums font-semibold text-neutral-900">
-                {quizConfig.questions.filter((q) => q.category === 'basics').length} /{' '}
-                {quizConfig.questions.filter((q) => q.category === 'communities').length}
+                {quizConfig.questions.filter((q) => q.category === 'basics').length} Q ·{' '}
+                {(quizConfig.paperTimers?.basics?.timerEnabled ?? quizConfig.timerEnabled)
+                  ? formatSecondsMMSS(
+                      quizConfig.paperTimers?.basics?.timerSeconds ?? quizConfig.timerSeconds,
+                    )
+                  : 'Off'}
               </span>
             </div>
             <div className="flex items-center justify-between text-neutral-500">
-              <span>Timer</span>
+              <span>Paper 2 · Community</span>
               <span className="font-mono tabular-nums font-semibold text-neutral-900">
-                {quizConfig.timerEnabled
-                  ? `${formatSecondsMMSS(quizConfig.timerSeconds)} (${quizConfig.timerMode === 'per_question' ? 'per Q' : 'total'})`
+                {quizConfig.questions.filter((q) => q.category === 'communities').length} Q ·{' '}
+                {(quizConfig.paperTimers?.communities?.timerEnabled ?? quizConfig.timerEnabled)
+                  ? formatSecondsMMSS(
+                      quizConfig.paperTimers?.communities?.timerSeconds ?? quizConfig.timerSeconds,
+                    )
                   : 'Off'}
               </span>
             </div>

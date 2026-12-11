@@ -99,6 +99,8 @@ export function getCategoryStudyGuide(category: string): string {
 
 export interface QuizTrackOption {
   id: string;
+  paperNumber: number;
+  paperCode: string;
   label: string;
   paperTitle: string;
   description: string;
@@ -119,13 +121,15 @@ export function getSelectableQuizTracks(questions: QuizQuestion[]): QuizTrackOpt
     return order(a) - order(b);
   });
 
-  return categories.map((cat) => {
+  return categories.map((cat, idx) => {
     const count = getQuestionsForTopic(questions, cat).length;
     if (cat === 'basics') {
       return {
         id: 'basics',
+        paperNumber: 1,
+        paperCode: 'Paper 1',
         label: 'Basic Questions',
-        paperTitle: 'Basic Questions Paper',
+        paperTitle: 'Paper 1 · Basic Questions Paper',
         description:
           'Core workspace guidelines, clear communication, confidentiality, and active listening.',
         questionCount: count,
@@ -134,18 +138,23 @@ export function getSelectableQuizTracks(questions: QuizQuestion[]): QuizTrackOpt
     if (cat === 'communities') {
       return {
         id: 'communities',
+        paperNumber: 2,
+        paperCode: 'Paper 2',
         label: 'Community Questions',
-        paperTitle: 'Community Questions Paper',
+        paperTitle: 'Paper 2 · Community Questions Paper',
         description:
           'Welcoming new members, constructive disagreement, shared norms, and peer feedback.',
         questionCount: count,
       };
     }
     const title = toTitleCase(cat);
+    const paperNum = idx + 1;
     return {
       id: cat,
+      paperNumber: paperNum,
+      paperCode: `Paper ${paperNum}`,
       label: `${title} Questions`,
-      paperTitle: `${title} Questions Paper`,
+      paperTitle: `Paper ${paperNum} · ${title} Questions Paper`,
       description: getCategoryStudyGuide(cat),
       questionCount: count,
     };

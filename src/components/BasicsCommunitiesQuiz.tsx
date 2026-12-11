@@ -36,6 +36,7 @@ import {
   computeRemainingSecondsFromDeadline,
   DEFAULT_QUIZ_CONFIG,
   formatSecondsMMSS,
+  getEffectivePaperTimer,
   type QuizConfig,
 } from '../utils/quizConfig';
 import {
@@ -76,8 +77,8 @@ function getStatsStorageKey(uid: string): string {
   return `bookpage_quiz_stats_${uid}`;
 }
 
-function getAttemptStorageKey(uid: string): string {
-  return `bookpage_quiz_attempt_${uid}`;
+function getAttemptStorageKey(uid: string, topicKey?: string | null): string {
+  return topicKey ? `bookpage_quiz_attempt_${uid}_${topicKey}` : `bookpage_quiz_attempt_${uid}`;
 }
 
 function playFallbackChime(): void {
@@ -153,6 +154,11 @@ export function BasicsCommunitiesQuiz({
   const selectedTrack = useMemo(
     () => tracks.find((item) => item.id === topic) ?? null,
     [tracks, topic],
+  );
+
+  const effectiveTimer = useMemo(
+    () => getEffectivePaperTimer(quizConfig, topic ?? 'basics'),
+    [quizConfig, topic],
   );
 
   const questions = useMemo(
@@ -275,7 +281,10 @@ export function BasicsCommunitiesQuiz({
         if (!attemptRestoredRef.current) {
           attemptRestoredRef.current = true;
           try {
-            const rawAttempt = localStorage.getItem(getAttemptStorageKey(uid));
+            const rawAttempt =
+              localStorage.getItem(getAttemptStorageKey(uid)) ||
+              localStorage.getItem(getAttemptStorageKey(uid, 'basics')) ||
+              localStorage.getItem(getAttemptStorageKey(uid, 'communities'));
             if (rawAttempt) {
               const saved = JSON.parse(rawAttempt) as PersistedAttemptState;
               if (
@@ -287,6 +296,7 @@ export function BasicsCommunitiesQuiz({
                 saved.topic !== 'all' &&
                 getQuestionsForTopic(loaded.questions, saved.topic).length > 0
               ) {
+                const paperTimer = getEffectivePaperTimer(loaded, saved.topic);
                 setTopic(saved.topic);
                 setAnswers(saved.answers || {});
                 setCurrentIndex(saved.currentIndex || 0);
@@ -295,13 +305,13 @@ export function BasicsCommunitiesQuiz({
                 setQuestionDeadlineMs(saved.questionDeadlineMs || saved.deadlineMs);
                 setHasStarted(true);
                 const activeTargetDeadline =
-                  loaded.timerMode === 'per_question'
+                  paperTimer.timerMode === 'per_question'
                     ? saved.questionDeadlineMs || saved.deadlineMs
                     : saved.deadlineMs;
                 setSecondsLeft(
-                  loaded.timerEnabled
+                  paperTimer.timerEnabled
                     ? computeRemainingSecondsFromDeadline(activeTargetDeadline)
-                    : loaded.timerSeconds,
+                    : paperTimer.timerSeconds,
                 );
                 return;
               }
@@ -309,7 +319,7 @@ export function BasicsCommunitiesQuiz({
           } catch {
             // Ignore malformed local attempt state
           }
-          setSecondsLeft(loaded.timerSeconds);
+          setSecondsLeft(getEffectivePaperTimer(loaded, 'basics').timerSeconds);
         }
       })
       .catch(() => {
@@ -392,6 +402,7 @@ export function BasicsCommunitiesQuiz({
       };
       try {
         localStorage.setItem(getAttemptStorageKey(uid), JSON.stringify(next));
+        localStorage.setItem(getAttemptStorageKey(uid, activeTopic), JSON.stringify(next));
       } catch {
         // Ignore storage quota errors
       }
@@ -418,6 +429,9 @@ export function BasicsCommunitiesQuiz({
       setShowHint(false);
       try {
         localStorage.removeItem(getAttemptStorageKey(uid));
+        if (topic) {
+          localStorage.removeItem(getAttemptStorageKey(uid, topic));
+        }
       } catch {
         // Ignore storage error
       }
@@ -454,17 +468,18 @@ export function BasicsCommunitiesQuiz({
       questions.length,
       secondsLeft,
       summary.percentage,
+      topic,
     ],
   );
 
   // Strict deadline-based timer enforcement (cannot be reset by page refresh)
   useEffect(() => {
-    if (!hasStarted || !quizConfig.timerEnabled || loadingQuiz || isCompleted || questions.length === 0) {
+    if (!hasStarted || !effectiveTimer.timerEnabled || loadingQuiz || isCompleted || questions.length === 0) {
       return;
     }
 
     const activeDeadline =
-      quizConfig.timerMode === 'per_question' ? questionDeadlineMs : deadlineMs;
+      effectiveTimer.timerMode === 'per_question' ? questionDeadlineMs : deadlineMs;
     if (!activeDeadline) return;
 
     const evaluateClock = () => {
@@ -474,13 +489,13 @@ export function BasicsCommunitiesQuiz({
         timeoutHandledRef.current = true;
         playTimerAlertSound();
 
-        if (quizConfig.timerMode === 'per_question' && currentIndex + 1 < questions.length) {
+        if (effectiveTimer.timerMode === 'per_question' && currentIndex + 1 < questions.length) {
           const nextIdx = currentIndex + 1;
-          const nextDeadline = computeDeadlineMs(Date.now(), quizConfig.timerSeconds);
+          const nextDeadline = computeDeadlineMs(Date.now(), effectiveTimer.timerSeconds);
           setCurrentIndex(nextIdx);
           setShowHint(false);
           setQuestionDeadlineMs(nextDeadline);
-          setSecondsLeft(quizConfig.timerSeconds);
+          setSecondsLeft(effectiveTimer.timerSeconds);
           timeoutHandledRef.current = false;
           persistAttemptState({
             currentIndex: nextIdx,
@@ -499,9 +514,9 @@ export function BasicsCommunitiesQuiz({
     };
   }, [
     hasStarted,
-    quizConfig.timerEnabled,
-    quizConfig.timerMode,
-    quizConfig.timerSeconds,
+    effectiveTimer.timerEnabled,
+    effectiveTimer.timerMode,
+    effectiveTimer.timerSeconds,
     loadingQuiz,
     isCompleted,
     questions.length,
@@ -664,7 +679,7 @@ export function BasicsCommunitiesQuiz({
           status: sessionStatus,
           currentQuestionIndex: currentIndex,
           totalQuestions: questions.length,
-          timerSecondsRemaining: quizConfig.timerEnabled ? secondsLeft : null,
+          timerSecondsRemaining: effectiveTimer.timerEnabled ? secondsLeft : null,
         });
 
         if (cameraReady) {
@@ -758,7 +773,7 @@ export function BasicsCommunitiesQuiz({
     questions.length,
     isCompleted,
     timedOut,
-    quizConfig.timerEnabled,
+    effectiveTimer.timerEnabled,
     secondsLeft,
     executeCaptureCommand,
     onBlocked,
@@ -770,8 +785,46 @@ export function BasicsCommunitiesQuiz({
     const camOk = cameraReady ? true : await startQuizCamera();
     if (!camOk) return;
 
+    // Enforce existing paper timer deadline if user previously started this paper under the active config
+    try {
+      const existingRaw = localStorage.getItem(getAttemptStorageKey(uid, topic));
+      if (existingRaw) {
+        const existing = JSON.parse(existingRaw) as PersistedAttemptState;
+        if (
+          existing &&
+          existing.topic === topic &&
+          existing.configUpdatedAt === quizConfig.updatedAt &&
+          !existing.isCompleted &&
+          existing.startedAtMs > 0
+        ) {
+          const targetDeadline =
+            effectiveTimer.timerMode === 'per_question'
+              ? existing.questionDeadlineMs || existing.deadlineMs
+              : existing.deadlineMs;
+          const remaining = effectiveTimer.timerEnabled
+            ? computeRemainingSecondsFromDeadline(targetDeadline)
+            : effectiveTimer.timerSeconds;
+
+          timeoutHandledRef.current = false;
+          setCurrentIndex(Math.min(existing.currentIndex || 0, Math.max(0, questions.length - 1)));
+          setAnswers(existing.answers || {});
+          setIsCompleted(false);
+          setTimedOut(false);
+          setShowHint(false);
+          setStartedAtMs(existing.startedAtMs);
+          setDeadlineMs(existing.deadlineMs);
+          setQuestionDeadlineMs(existing.questionDeadlineMs || existing.deadlineMs);
+          setSecondsLeft(remaining);
+          setHasStarted(true);
+          return;
+        }
+      }
+    } catch {
+      // Proceed with fresh attempt if stored state invalid
+    }
+
     const now = Date.now();
-    const initialDeadline = computeDeadlineMs(now, quizConfig.timerSeconds);
+    const initialDeadline = computeDeadlineMs(now, effectiveTimer.timerSeconds);
     timeoutHandledRef.current = false;
     setCurrentIndex(0);
     setAnswers({});
@@ -781,7 +834,7 @@ export function BasicsCommunitiesQuiz({
     setStartedAtMs(now);
     setDeadlineMs(initialDeadline);
     setQuestionDeadlineMs(initialDeadline);
-    setSecondsLeft(quizConfig.timerSeconds);
+    setSecondsLeft(effectiveTimer.timerSeconds);
     setHasStarted(true);
 
     persistAttemptState({
@@ -800,7 +853,7 @@ export function BasicsCommunitiesQuiz({
     if (!currentQuestion || hasAnsweredCurrent || isCompleted) {
       return;
     }
-    if (quizConfig.timerEnabled && secondsLeft <= 0) {
+    if (effectiveTimer.timerEnabled && secondsLeft <= 0) {
       return;
     }
     const nextAnswers = {
@@ -817,11 +870,11 @@ export function BasicsCommunitiesQuiz({
       setCurrentIndex(nextIdx);
       setShowHint(false);
 
-      if (quizConfig.timerEnabled && quizConfig.timerMode === 'per_question') {
-        const nextDeadline = computeDeadlineMs(Date.now(), quizConfig.timerSeconds);
+      if (effectiveTimer.timerEnabled && effectiveTimer.timerMode === 'per_question') {
+        const nextDeadline = computeDeadlineMs(Date.now(), effectiveTimer.timerSeconds);
         timeoutHandledRef.current = false;
         setQuestionDeadlineMs(nextDeadline);
-        setSecondsLeft(quizConfig.timerSeconds);
+        setSecondsLeft(effectiveTimer.timerSeconds);
         persistAttemptState({
           currentIndex: nextIdx,
           questionDeadlineMs: nextDeadline,
@@ -837,7 +890,7 @@ export function BasicsCommunitiesQuiz({
   const handleRetake = () => {
     if (!topic || questions.length === 0) return;
     const now = Date.now();
-    const nextDeadline = computeDeadlineMs(now, quizConfig.timerSeconds);
+    const nextDeadline = computeDeadlineMs(now, effectiveTimer.timerSeconds);
     timeoutHandledRef.current = false;
     setCurrentIndex(0);
     setAnswers({});
@@ -848,7 +901,7 @@ export function BasicsCommunitiesQuiz({
     setStartedAtMs(now);
     setDeadlineMs(nextDeadline);
     setQuestionDeadlineMs(nextDeadline);
-    setSecondsLeft(quizConfig.timerSeconds);
+    setSecondsLeft(effectiveTimer.timerSeconds);
     setHasStarted(true);
 
     persistAttemptState({
@@ -873,7 +926,7 @@ export function BasicsCommunitiesQuiz({
     setShowHint(false);
     setReviewFilter('all');
     setTopic(null);
-    setSecondsLeft(quizConfig.timerSeconds);
+    setSecondsLeft(effectiveTimer.timerSeconds);
     try {
       localStorage.removeItem(getAttemptStorageKey(uid));
     } catch {
@@ -882,11 +935,11 @@ export function BasicsCommunitiesQuiz({
   };
 
   const isTimerLow =
-    quizConfig.timerEnabled &&
-    secondsLeft <= Math.max(10, Math.floor(quizConfig.timerSeconds * 0.2));
+    effectiveTimer.timerEnabled &&
+    secondsLeft <= Math.max(10, Math.floor(effectiveTimer.timerSeconds * 0.2));
 
-  const timerProgressPercent = quizConfig.timerEnabled
-    ? Math.max(0, Math.min(100, Math.round((secondsLeft / quizConfig.timerSeconds) * 100)))
+  const timerProgressPercent = effectiveTimer.timerEnabled
+    ? Math.max(0, Math.min(100, Math.round((secondsLeft / effectiveTimer.timerSeconds) * 100)))
     : 100;
 
   const filteredReviewQuestions =
@@ -945,55 +998,84 @@ export function BasicsCommunitiesQuiz({
               <div className="lg:col-span-7 bg-white border border-neutral-200 rounded-xl p-6 space-y-5">
                 <div className="space-y-1.5">
                   <p className="text-xs font-medium text-neutral-500">
-                    Step 1 of 2 · Single-Topic Assessment
+                    Step 1 of 2 · Choose One Assessment Paper
                   </p>
                   <h1 className="text-xl font-semibold text-neutral-900 text-balance">
-                    Choose Basic or Community Questions
+                    Select Paper 1 (Basic) or Paper 2 (Community)
                   </h1>
                   <p className="text-sm text-neutral-600 leading-relaxed">
-                    Select one topic below—either Basic Questions or Community Questions, not both. Once selected, your assessment paper will open to begin.
+                    Basic Questions and Community Questions are administered as two separate papers with their own enforced timer law. Pick one paper to open its cover sheet.
                   </p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   {tracks.map((track) => {
-                    const TrackIcon =
-                      track.id === 'communities'
-                        ? Users
-                        : track.id === 'basics'
-                          ? BookOpen
-                          : FileText;
+                    const isCommunity = track.id === 'communities';
+                    const TrackIcon = isCommunity
+                      ? Users
+                      : track.id === 'basics'
+                        ? BookOpen
+                        : FileText;
+                    const paperTimer = getEffectivePaperTimer(quizConfig, track.id);
                     return (
                       <button
                         key={track.id}
                         type="button"
                         onClick={() => setTopic(track.id)}
-                        className="group text-left rounded-xl border border-neutral-200 bg-white hover:border-neutral-900 hover:bg-neutral-50 p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer"
+                        className={`group text-left rounded-xl border overflow-hidden bg-white transition-colors flex flex-col justify-between cursor-pointer ${
+                          isCommunity
+                            ? 'border-emerald-300 hover:border-emerald-700'
+                            : 'border-slate-300 hover:border-slate-900'
+                        }`}
                       >
-                        <div className="space-y-2.5">
-                          <div className="w-10 h-10 rounded-lg border border-neutral-200 bg-neutral-50 flex items-center justify-center text-neutral-800 group-hover:border-neutral-300">
-                            <TrackIcon className="w-5 h-5 text-red-600" />
-                          </div>
-                          <div className="space-y-1">
-                            <h2 className="text-base font-semibold text-neutral-900">
-                              {track.label}
-                            </h2>
-                            <p className="text-xs text-neutral-500 font-mono tabular-nums">
-                              {track.questionCount} questions ·{' '}
-                              {quizConfig.timerEnabled
-                                ? formatSecondsMMSS(quizConfig.timerSeconds)
-                                : 'Untimed'}
-                            </p>
-                          </div>
-                          <p className="text-xs text-neutral-600 leading-relaxed">
-                            {track.description}
-                          </p>
+                        <div
+                          className={`px-5 py-2.5 border-b flex items-center justify-between text-xs font-semibold ${
+                            isCommunity
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : 'bg-slate-50 border-slate-200 text-slate-900'
+                          }`}
+                        >
+                          <span>{track.paperCode}</span>
+                          <span className="font-mono tabular-nums font-medium">
+                            {track.questionCount} Questions
+                          </span>
                         </div>
 
-                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-neutral-900 whitespace-nowrap shrink-0">
-                          Open Paper
-                          <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
-                        </span>
+                        <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                          <div className="space-y-2.5">
+                            <div
+                              className={`w-10 h-10 rounded-lg border flex items-center justify-center ${
+                                isCommunity
+                                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                  : 'border-slate-200 bg-slate-50 text-slate-800'
+                              }`}
+                            >
+                              <TrackIcon className="w-5 h-5" />
+                            </div>
+                            <div className="space-y-1">
+                              <h2 className="text-base font-semibold text-neutral-900">
+                                {track.label}
+                              </h2>
+                              <p className="text-xs text-neutral-600 font-mono tabular-nums">
+                                {paperTimer.timerEnabled
+                                  ? `${formatSecondsMMSS(paperTimer.timerSeconds)} · ${paperTimer.timerMode === 'per_question' ? 'Per Question Law' : 'Total Paper Law'}`
+                                  : 'Untimed Practice'}
+                              </p>
+                            </div>
+                            <p className="text-xs text-neutral-600 leading-relaxed">
+                              {track.description}
+                            </p>
+                          </div>
+
+                          <span
+                            className={`inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0 ${
+                              isCommunity ? 'text-emerald-800' : 'text-slate-900'
+                            }`}
+                          >
+                            Open {track.paperCode}
+                            <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
+                          </span>
+                        </div>
                       </button>
                     );
                   })}
@@ -1001,17 +1083,23 @@ export function BasicsCommunitiesQuiz({
               </div>
             ) : (
               <div className="lg:col-span-7 bg-white border border-neutral-200 rounded-xl overflow-hidden">
-                <div className="px-6 py-3.5 bg-neutral-50 border-b border-neutral-200 flex items-center justify-between gap-4">
+                <div
+                  className={`px-6 py-3.5 border-b flex items-center justify-between gap-4 ${
+                    selectedTrack.id === 'communities'
+                      ? 'bg-emerald-50 border-emerald-200'
+                      : 'bg-slate-50 border-slate-200'
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={() => setTopic(null)}
                     className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-700 hover:text-neutral-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
-                    Choose Another Topic
+                    Choose Another Paper
                   </button>
-                  <span className="text-xs text-neutral-500 whitespace-nowrap truncate">
-                    Assessment Paper · {selectedTrack.label}
+                  <span className="text-xs font-medium text-neutral-700 whitespace-nowrap truncate">
+                    {selectedTrack.paperCode} · {selectedTrack.label}
                   </span>
                 </div>
 
@@ -1036,9 +1124,13 @@ export function BasicsCommunitiesQuiz({
                       </p>
                     </div>
                     <div className="p-3.5">
-                      <p className="text-xs text-neutral-500">Timer Law</p>
+                      <p className="text-xs text-neutral-500">
+                        {selectedTrack.paperCode} Timer Law
+                      </p>
                       <p className="text-lg font-semibold font-mono tabular-nums text-neutral-900 mt-0.5">
-                        {quizConfig.timerEnabled ? formatSecondsMMSS(quizConfig.timerSeconds) : 'Untimed'}
+                        {effectiveTimer.timerEnabled
+                          ? formatSecondsMMSS(effectiveTimer.timerSeconds)
+                          : 'Untimed'}
                       </p>
                     </div>
                     <div className="p-3.5">
@@ -1059,14 +1151,14 @@ export function BasicsCommunitiesQuiz({
                     <ol className="space-y-1.5 text-xs text-neutral-600">
                       <li>
                         <span className="font-mono font-semibold text-neutral-800 mr-2">01.</span>
-                        This paper tests {selectedTrack.label.toLowerCase()} only ({questions.length} questions).
+                        This paper tests {selectedTrack.paperCode} ({selectedTrack.label.toLowerCase()}) only across {questions.length} questions.
                       </li>
                       <li>
                         <span className="font-mono font-semibold text-neutral-800 mr-2">02.</span>
-                        {quizConfig.timerEnabled
-                          ? quizConfig.timerMode === 'per_question'
-                            ? `Each question allows ${formatSecondsMMSS(quizConfig.timerSeconds)} and advances automatically at 00:00.`
-                            : `Once started, the ${formatSecondsMMSS(quizConfig.timerSeconds)} countdown runs continuously across refreshes and auto-submits at 00:00.`
+                        {effectiveTimer.timerEnabled
+                          ? effectiveTimer.timerMode === 'per_question'
+                            ? `Each question allows ${formatSecondsMMSS(effectiveTimer.timerSeconds)} and advances automatically at 00:00.`
+                            : `Once started, the ${formatSecondsMMSS(effectiveTimer.timerSeconds)} countdown runs continuously across refreshes and auto-submits at 00:00.`
                           : 'Take your time reviewing each concept explanation after selecting your answer.'}
                       </li>
                       <li>
@@ -1087,7 +1179,9 @@ export function BasicsCommunitiesQuiz({
                     ) : (
                       <Play className="w-4 h-4" />
                     )}
-                    {cameraReady ? `Start ${selectedTrack.label} Quiz` : 'Allow Camera & Start Quiz'}
+                    {cameraReady
+                      ? `Start ${selectedTrack.paperCode} (${selectedTrack.label})`
+                      : 'Allow Camera & Start Paper'}
                   </button>
                 </div>
               </div>
@@ -1279,7 +1373,7 @@ export function BasicsCommunitiesQuiz({
             </section>
 
             <aside className="lg:col-span-4 space-y-4">
-              {quizConfig.timerEnabled && (
+              {effectiveTimer.timerEnabled && (
                 <div
                   aria-live="polite"
                   className={`bg-white border rounded-xl p-4 space-y-2.5 ${
@@ -1289,7 +1383,8 @@ export function BasicsCommunitiesQuiz({
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-medium text-neutral-600 flex items-center gap-1.5">
                       <Clock className={`w-3.5 h-3.5 ${isTimerLow ? 'text-red-600' : 'text-neutral-500'}`} />
-                      {quizConfig.timerMode === 'per_question' ? 'Question Timer Law' : 'Quiz Timer Law'}
+                      {selectedTrack?.paperCode ?? 'Paper'} ·{' '}
+                      {effectiveTimer.timerMode === 'per_question' ? 'Question Timer Law' : 'Paper Timer Law'}
                     </span>
                     <span className={`font-medium ${isTimerLow ? 'text-red-700' : 'text-neutral-500'}`}>
                       {isTimerLow ? 'Final Seconds' : 'Enforced'}
@@ -1367,7 +1462,7 @@ export function BasicsCommunitiesQuiz({
                     {Object.keys(answers).length}/{questions.length}
                   </span>
                 </div>
-                <div className="grid grid-cols-5 gap-1.5">
+                <div className="grid grid-cols-5 gap-1.5 max-h-56 overflow-y-auto pr-1">
                   {questions.map((q, idx) => {
                     const answered = answers[q.id] !== undefined;
                     const isCurrent = idx === currentIndex;
