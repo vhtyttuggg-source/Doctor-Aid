@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Ban,
   Camera,
@@ -18,6 +18,10 @@ import type {
   UserDirectoryEntry,
 } from '../../services/accessService';
 import { formatSecondsMMSS } from '../../utils/quizConfig';
+import {
+  classifyQuizSessionStage,
+  partitionUserCaptureCommands,
+} from '../../utils/quizCapture';
 import { AuthMedia } from '../AuthMedia';
 
 interface LiveQuizMonitorPanelProps {
@@ -37,6 +41,8 @@ interface LiveQuizMonitorPanelProps {
   onRefresh: () => Promise<void>;
 }
 
+type SessionFilterTab = 'all' | 'active';
+
 export function LiveQuizMonitorPanel({
   sessions,
   commands,
@@ -55,6 +61,7 @@ export function LiveQuizMonitorPanel({
   const [refreshing, setRefreshing] = useState(false);
   const [recordingSecondsByUid, setRecordingSecondsByUid] = useState<Record<string, number>>({});
   const [expandedCommandId, setExpandedCommandId] = useState<string | null>(null);
+  const [sessionFilter, setSessionFilter] = useState<SessionFilterTab>('all');
 
   const getRecordingSeconds = (uid: string) => recordingSecondsByUid[uid] ?? 5;
 
@@ -77,37 +84,109 @@ export function LiveQuizMonitorPanel({
     }
   };
 
-  const latestCommandByUid = new Map<string, QuizCaptureCommand>();
-  for (const cmd of commands) {
-    if (!latestCommandByUid.has(cmd.targetUid)) {
-      latestCommandByUid.set(cmd.targetUid, cmd);
+  const sessionByUid = useMemo(() => {
+    const map = new Map<string, QuizSessionEntry>();
+    for (const s of sessions) {
+      map.set(s.uid, s);
     }
-  }
+    return map;
+  }, [sessions]);
 
-  const sessionByUid = new Map<string, QuizSessionEntry>();
-  for (const s of sessions) {
-    sessionByUid.set(s.uid, s);
-  }
+  const enrichedSessions = useMemo(() => {
+    const nowMs = Date.now();
+    const list = sessions.map((s) => {
+      const isBlocked = blockedUids.has(s.uid) || s.status === 'blocked';
+      const classification = classifyQuizSessionStage(s, nowMs);
+      const rank = isBlocked
+        ? 4
+        : classification.isActivelyInQuiz
+          ? 0
+          : classification.stage === 'selecting_paper' && !classification.isStale
+            ? 1
+            : classification.stage === 'taking_quiz'
+              ? 2
+              : 3;
+      return {
+        session: s,
+        isBlocked,
+        classification,
+        rank,
+      };
+    });
+
+    list.sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return Date.parse(b.session.lastSeenAt) - Date.parse(a.session.lastSeenAt);
+    });
+
+    return list;
+  }, [sessions, blockedUids]);
+
+  const activeTakerCount = enrichedSessions.filter(
+    (item) =>
+      !item.isBlocked &&
+      item.session.status === 'in_progress' &&
+      !item.classification.isStale,
+  ).length;
+
+  const visibleSessions =
+    sessionFilter === 'active'
+      ? enrichedSessions.filter(
+          (item) =>
+            !item.isBlocked &&
+            item.session.status === 'in_progress' &&
+            !item.classification.isStale,
+        )
+      : enrichedSessions;
 
   return (
     <section aria-label="Live quiz camera monitor" className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-neutral-900">Live Quiz Camera &amp; Recording Monitor</h2>
+          <h2 className="text-base font-semibold text-neutral-900">
+            Live Quiz Camera &amp; Recording Monitor
+          </h2>
           <p className="text-xs text-neutral-500">
-            Request a live picture or video/audio recording anytime during a learner&apos;s quiz session, or block access immediately.
+            Take a live verification picture or video/audio recording of each user actively in their quiz sections.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void handleRefresh()}
-          disabled={refreshing}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 bg-white text-xs font-medium text-neutral-800 hover:bg-neutral-50 cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-          Refresh Sessions
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 p-1 bg-neutral-100 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setSessionFilter('all')}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 ${
+                sessionFilter === 'all'
+                  ? 'bg-white text-neutral-900 shadow-xs'
+                  : 'text-neutral-600 hover:text-neutral-900'
+              }`}
+            >
+              All Sessions ({sessions.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSessionFilter('active')}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 ${
+                sessionFilter === 'active'
+                  ? 'bg-white text-neutral-900 shadow-xs'
+                  : 'text-neutral-600 hover:text-neutral-900'
+              }`}
+            >
+              Active Now ({activeTakerCount})
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleRefresh()}
+            disabled={refreshing}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 bg-white text-xs font-medium text-neutral-800 hover:bg-neutral-50 cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            Refresh Sessions
+          </button>
+        </div>
       </div>
 
       {commandError && (
@@ -116,25 +195,48 @@ export function LiveQuizMonitorPanel({
         </p>
       )}
 
-      {sessions.length === 0 ? (
+      {visibleSessions.length === 0 ? (
         <div className="bg-white border border-neutral-200 rounded-xl p-12 text-center space-y-2">
           <Video className="w-6 h-6 text-neutral-400 mx-auto" />
-          <p className="text-sm font-medium text-neutral-800">No active quiz sessions right now</p>
+          <p className="text-sm font-medium text-neutral-800">
+            {sessionFilter === 'active' && sessions.length > 0
+              ? 'No users are actively answering questions right now'
+              : 'No active quiz sessions right now'}
+          </p>
           <p className="text-xs text-neutral-500">
             Once an approved user opens the quiz and enables their camera, their live session will appear here.
           </p>
         </div>
       ) : (
         <div className="space-y-4">
-          {sessions.map((s) => {
-            const isBlocked = blockedUids.has(s.uid) || s.status === 'blocked';
+          {visibleSessions.map(({ session: s, isBlocked, classification }) => {
             const isSendingPhoto = busyActionId === `capture:photo:${s.uid}`;
             const isSendingVideo = busyActionId === `capture:video:${s.uid}`;
             const isBlocking = busyActionId === `block:${s.uid}`;
-            const latestCmd = latestCommandByUid.get(s.uid);
-            const activeCmdRunning =
-              latestCmd && (latestCmd.status === 'pending' || latestCmd.status === 'capturing');
+
+            const captureSummary = partitionUserCaptureCommands(commands, s.uid);
+            const activeCmd = captureSummary.activeCommand;
+            const latestCmd = captureSummary.latestAny;
+            const latestPhoto = captureSummary.latestCompletedPhoto;
+            const latestRecording = captureSummary.latestCompletedRecording;
+
+            const isCaptureDisabled =
+              isBlocked || !s.cameraReady || isSendingPhoto || isSendingVideo || Boolean(activeCmd);
             const selectedSecs = getRecordingSeconds(s.uid);
+
+            const stageLabel = isBlocked
+              ? 'Blocked'
+              : classification.stage === 'taking_quiz'
+                ? classification.isStale
+                  ? 'Paused / Offline'
+                  : 'Active in Quiz'
+                : classification.stage === 'selecting_paper'
+                  ? classification.isStale
+                    ? 'Idle on Setup'
+                    : 'Choosing Track / Paper'
+                  : classification.stage === 'timed_out'
+                    ? 'Timed Out'
+                    : 'Completed';
 
             return (
               <article
@@ -147,11 +249,15 @@ export function LiveQuizMonitorPanel({
                       <h3 className="text-base font-semibold text-neutral-900">{s.userName}</h3>
                       <span aria-hidden="true">·</span>
                       <span>{s.userEmail}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums">
-                        Q {Math.min(s.currentQuestionIndex + 1, Math.max(1, s.totalQuestions))} / {s.totalQuestions}
-                      </span>
-                      {s.timerSecondsRemaining !== null && (
+                      {s.totalQuestions > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            Q {Math.min(s.currentQuestionIndex + 1, s.totalQuestions)} / {s.totalQuestions}
+                          </span>
+                        </>
+                      )}
+                      {s.timerSecondsRemaining !== null && s.totalQuestions > 0 && (
                         <>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums inline-flex items-center gap-1 text-neutral-700">
@@ -167,20 +273,14 @@ export function LiveQuizMonitorPanel({
                         className={
                           isBlocked
                             ? 'text-red-700'
-                            : s.status === 'in_progress'
+                            : classification.isActivelyInQuiz
                               ? 'text-emerald-700'
-                              : s.status === 'timed_out'
+                              : classification.stage === 'timed_out'
                                 ? 'text-amber-700'
                                 : 'text-neutral-600'
                         }
                       >
-                        {isBlocked
-                          ? 'Blocked'
-                          : s.status === 'in_progress'
-                            ? 'Active in Quiz'
-                            : s.status === 'timed_out'
-                              ? 'Timed Out'
-                              : 'Completed'}
+                        {stageLabel}
                       </span>
                       <span aria-hidden="true" className="text-neutral-300">·</span>
                       <span className={s.cameraReady ? 'text-emerald-700' : 'text-amber-700'}>
@@ -196,11 +296,12 @@ export function LiveQuizMonitorPanel({
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      disabled={isBlocked || !s.cameraReady || isSendingPhoto || Boolean(activeCmdRunning)}
+                      disabled={isCaptureDisabled}
+                      title={!s.cameraReady ? 'Waiting for learner camera permission' : 'Capture a live photo now'}
                       onClick={() => void handleCaptureClick(s.uid, 'photo')}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-900 text-white text-xs font-medium hover:bg-neutral-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      {isSendingPhoto ? (
+                      {isSendingPhoto || (activeCmd?.commandType === 'photo') ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       ) : (
                         <Camera className="w-3.5 h-3.5" />
@@ -212,7 +313,7 @@ export function LiveQuizMonitorPanel({
                       <select
                         aria-label={`Recording duration for ${s.userName}`}
                         value={selectedSecs}
-                        disabled={isBlocked || !s.cameraReady || isSendingVideo || Boolean(activeCmdRunning)}
+                        disabled={isCaptureDisabled}
                         onChange={(e) =>
                           setRecordingSecondsByUid((prev) => ({
                             ...prev,
@@ -227,11 +328,12 @@ export function LiveQuizMonitorPanel({
                       </select>
                       <button
                         type="button"
-                        disabled={isBlocked || !s.cameraReady || isSendingVideo || Boolean(activeCmdRunning)}
+                        disabled={isCaptureDisabled}
+                        title={!s.cameraReady ? 'Waiting for learner camera permission' : `Record a ${selectedSecs}s clip now`}
                         onClick={() => void handleCaptureClick(s.uid, 'video')}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-neutral-900 text-xs font-medium hover:bg-neutral-50 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
-                        {isSendingVideo ? (
+                        {isSendingVideo || (activeCmd?.commandType === 'video') ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         ) : (
                           <Video className="w-3.5 h-3.5 text-red-600" />
@@ -300,45 +402,72 @@ export function LiveQuizMonitorPanel({
                   </div>
                 )}
 
-                {latestCmd && (
-                  <div className="rounded-lg bg-neutral-50 border border-neutral-200 p-3 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-medium text-neutral-800">
-                        {latestCmd.commandType === 'photo'
-                          ? 'Latest Picture Check'
-                          : `Latest Recording (${latestCmd.durationSeconds}s)`}
-                      </span>
-                      <span
-                        className={`inline-flex items-center gap-1 font-medium capitalize ${
-                          latestCmd.status === 'completed'
-                            ? 'text-emerald-700'
-                            : latestCmd.status === 'failed'
-                              ? 'text-red-700'
-                              : 'text-amber-700'
-                        }`}
-                      >
-                        {latestCmd.status === 'completed' ? (
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                        ) : latestCmd.status === 'failed' ? (
-                          <XCircle className="w-3.5 h-3.5" />
-                        ) : (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        )}
-                        {latestCmd.status}
+                {latestCmd && (activeCmd || latestCmd.status === 'failed') && (
+                  <div
+                    className={`rounded-lg border p-3 text-xs flex items-center justify-between gap-3 ${
+                      latestCmd.status === 'failed'
+                        ? 'bg-red-50 border-red-200 text-red-800'
+                        : 'bg-amber-50 border-amber-200 text-amber-900'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {latestCmd.status === 'failed' ? (
+                        <XCircle className="w-4 h-4 text-red-600 shrink-0" />
+                      ) : (
+                        <Loader2 className="w-4 h-4 text-amber-700 animate-spin shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {latestCmd.status === 'failed'
+                          ? `${latestCmd.commandType === 'photo' ? 'Picture' : 'Recording'} failed: ${latestCmd.errorMessage || 'Camera capture failed.'}`
+                          : `${latestCmd.commandType === 'photo' ? 'Capturing live picture' : `Recording ${latestCmd.durationSeconds}s live clip`}...`}
                       </span>
                     </div>
+                    <span className="font-mono tabular-nums text-[11px] shrink-0">
+                      {new Date(latestCmd.createdAt).toLocaleTimeString()}
+                    </span>
+                  </div>
+                )}
 
-                    {latestCmd.errorMessage && (
-                      <p className="text-xs text-red-700">{latestCmd.errorMessage}</p>
+                {(latestPhoto || latestRecording) && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+                    {latestPhoto && latestPhoto.resultMediaUrl && (
+                      <div className="rounded-lg bg-neutral-50 border border-neutral-200 p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-neutral-800 inline-flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            Latest Quiz Picture
+                          </span>
+                          <span className="text-neutral-500 font-mono tabular-nums">
+                            {new Date(latestPhoto.completedAt || latestPhoto.createdAt).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        <AuthMedia
+                          kind="photo"
+                          url={latestPhoto.resultMediaUrl}
+                          alt={`Live quiz picture for ${s.userName}`}
+                          className="w-full h-48 object-cover rounded-lg border border-neutral-200 bg-neutral-100"
+                        />
+                      </div>
                     )}
 
-                    {latestCmd.resultMediaUrl && (
-                      <AuthMedia
-                        kind={latestCmd.commandType === 'photo' ? 'photo' : 'recording'}
-                        url={latestCmd.resultMediaUrl}
-                        alt={`Live quiz ${latestCmd.commandType} for ${s.userName}`}
-                        className="w-full max-w-md h-48 object-cover rounded-lg border border-neutral-200 bg-neutral-950"
-                      />
+                    {latestRecording && latestRecording.resultMediaUrl && (
+                      <div className="rounded-lg bg-neutral-50 border border-neutral-200 p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-neutral-800 inline-flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            Latest Quiz Recording ({latestRecording.durationSeconds}s)
+                          </span>
+                          <span className="text-neutral-500 font-mono tabular-nums">
+                            {new Date(latestRecording.completedAt || latestRecording.createdAt).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        <AuthMedia
+                          kind="recording"
+                          url={latestRecording.resultMediaUrl}
+                          alt={`Live quiz recording for ${s.userName}`}
+                          className="w-full h-48 object-cover rounded-lg border border-neutral-200 bg-neutral-950"
+                        />
+                      </div>
                     )}
                   </div>
                 )}
@@ -351,10 +480,11 @@ export function LiveQuizMonitorPanel({
       {commands.length > 0 && (
         <div className="bg-white border border-neutral-200 rounded-xl p-5 space-y-3">
           <h3 className="text-sm font-semibold text-neutral-900">
-            Recent Quiz Camera &amp; Recording Captures (<span className="font-mono tabular-nums">{commands.length}</span>)
+            Recent Quiz Camera &amp; Recording Captures (
+            <span className="font-mono tabular-nums">{commands.length}</span>)
           </h3>
           <div className="divide-y divide-neutral-200">
-            {commands.slice(0, 15).map((cmd) => {
+            {commands.slice(0, 20).map((cmd) => {
               const sessionUser = sessionByUid.get(cmd.targetUid);
               const reqUser = requestsByUid.get(cmd.targetUid);
               const dirUser = usersByUid.get(cmd.targetUid);
@@ -411,6 +541,10 @@ export function LiveQuizMonitorPanel({
                     </div>
                   </div>
 
+                  {cmd.status === 'failed' && cmd.errorMessage && (
+                    <p className="text-red-700">{cmd.errorMessage}</p>
+                  )}
+
                   {isExpanded && cmd.resultMediaUrl && (
                     <AuthMedia
                       kind={cmd.commandType === 'photo' ? 'photo' : 'recording'}
@@ -428,4 +562,3 @@ export function LiveQuizMonitorPanel({
     </section>
   );
 }
-

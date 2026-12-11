@@ -41,6 +41,11 @@ import {
 } from '../utils/quizConfig';
 import type { QuizPaperGroup } from '../data/basicsCommunitiesQuiz';
 import {
+  buildMediaRecorderOptionCandidates,
+  clampCaptureDurationSeconds,
+  normalizeRecordingMimeType,
+} from '../utils/quizCapture';
+import {
   computeQuizSummary,
   getCategoryStudyGuide,
   getPaperGroupLabel,
@@ -115,6 +120,88 @@ function playFallbackChime(): void {
     }, 600);
   } catch {
     // Ignore browser autoplay restrictions
+  }
+}
+
+async function captureLivePhotoFromStream(
+  stream: MediaStream,
+  attachedVideo: HTMLVideoElement | null,
+): Promise<Blob> {
+  let targetVideo = attachedVideo;
+  let tempVideo: HTMLVideoElement | null = null;
+
+  try {
+    if (
+      !targetVideo ||
+      targetVideo.videoWidth === 0 ||
+      targetVideo.videoHeight === 0 ||
+      targetVideo.srcObject !== stream
+    ) {
+      tempVideo = document.createElement('video');
+      tempVideo.muted = true;
+      tempVideo.playsInline = true;
+      tempVideo.autoplay = true;
+      tempVideo.srcObject = stream;
+      targetVideo = tempVideo;
+
+      await tempVideo.play().catch(() => {});
+      await new Promise<void>((resolve, reject) => {
+        if (!tempVideo) {
+          reject(new Error('Camera stream element unavailable.'));
+          return;
+        }
+        if (tempVideo.videoWidth > 0 && tempVideo.videoHeight > 0) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          if (tempVideo && tempVideo.videoWidth > 0 && tempVideo.videoHeight > 0) {
+            settled = true;
+            window.clearTimeout(timer);
+            resolve();
+          }
+        };
+        const poll = window.setInterval(finish, 60);
+        const timer = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          window.clearInterval(poll);
+          reject(new Error('Camera preview frame is not ready yet.'));
+        }, 2500);
+        tempVideo.addEventListener('loadeddata', finish, { once: true });
+        tempVideo.addEventListener('canplay', finish, { once: true });
+      });
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetVideo.videoWidth;
+    canvas.height = targetVideo.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas capture context unavailable.');
+    }
+    ctx.drawImage(targetVideo, 0, 0, canvas.width, canvas.height);
+
+    const jpegBlob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((result) => resolve(result), 'image/jpeg', 0.88);
+    });
+    if (jpegBlob && jpegBlob.size > 0) {
+      return jpegBlob;
+    }
+
+    const pngBlob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((result) => resolve(result), 'image/png');
+    });
+    if (pngBlob && pngBlob.size > 0) {
+      return pngBlob;
+    }
+    throw new Error('Captured photo frame was empty.');
+  } finally {
+    if (tempVideo) {
+      tempVideo.srcObject = null;
+    }
   }
 }
 
@@ -245,7 +332,9 @@ export function BasicsCommunitiesQuiz({
           errName === 'NotFoundError' ||
           errName === 'DevicesNotFoundError' ||
           errName === 'OverconstrainedError' ||
-          errName === 'SecurityError'
+          errName === 'SecurityError' ||
+          errName === 'NotReadableError' ||
+          errName === 'AbortError'
         ) {
           stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
         } else {
@@ -560,6 +649,26 @@ export function BasicsCommunitiesQuiz({
     persistAttemptState,
   ]);
 
+  const sessionTelemetryRef = useRef({
+    cameraReady: false,
+    hasStarted: false,
+    isCompleted: false,
+    timedOut: false,
+    currentIndex: 0,
+    totalQuestions: 0,
+    timerSecondsRemaining: null as number | null,
+  });
+
+  sessionTelemetryRef.current = {
+    cameraReady,
+    hasStarted,
+    isCompleted,
+    timedOut,
+    currentIndex,
+    totalQuestions: hasStarted ? questions.length : 0,
+    timerSecondsRemaining: hasStarted && effectiveTimer.timerEnabled ? secondsLeft : null,
+  };
+
   // Execute remote admin picture or video capture commands anytime during the quiz
   const executeCaptureCommand = useCallback(
     async (cmd: QuizCaptureCommand) => {
@@ -583,24 +692,7 @@ export function BasicsCommunitiesQuiz({
         const stream = streamRef.current;
 
         if (cmd.commandType === 'photo') {
-          const videoEl = videoRef.current;
-          if (!videoEl || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
-            throw new Error('Camera preview frame is not ready yet.');
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = videoEl.videoWidth;
-          canvas.height = videoEl.videoHeight;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) throw new Error('Canvas capture context unavailable.');
-          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-
-          const blob = await new Promise<Blob | null>((resolve) => {
-            canvas.toBlob((result) => resolve(result), 'image/jpeg', 0.88);
-          });
-          if (!blob || blob.size === 0) {
-            throw new Error('Captured photo frame was empty.');
-          }
-
+          const blob = await captureLivePhotoFromStream(stream, videoRef.current);
           const url = await uploadMedia('photo', blob, 'quiz-proctor');
           await updateQuizCaptureCommandStatus(cmd.id, {
             status: 'completed',
@@ -616,50 +708,105 @@ export function BasicsCommunitiesQuiz({
           throw new Error('MediaRecorder is unsupported in this browser.');
         }
 
-        setIsAdminRecordingClip(true);
-        const clipSecs = Math.max(2, Math.min(15, cmd.durationSeconds || 5));
-        setCaptureNotice(`Administrator requested a live ${clipSecs}s recording — capturing now...`);
-        const hasAudio = stream.getAudioTracks().length > 0;
-        const mimeTypes = hasAudio
-          ? ['video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']
-          : ['video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
-        const chosenMime = mimeTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
-        const recorder = chosenMime
-          ? new MediaRecorder(stream, {
-              mimeType: chosenMime,
-              videoBitsPerSecond: 300000,
-              audioBitsPerSecond: 64000,
-            })
-          : new MediaRecorder(stream, { videoBitsPerSecond: 300000 });
+        const liveVideoTracks = stream.getVideoTracks().filter((t) => t.readyState === 'live');
+        if (liveVideoTracks.length === 0) {
+          throw new Error('Live video track is unavailable.');
+        }
+        const liveAudioTracks = stream.getAudioTracks().filter((t) => t.readyState === 'live');
+        const recordStream = new MediaStream([...liveVideoTracks, ...liveAudioTracks]);
 
+        setIsAdminRecordingClip(true);
+        const clipSecs = clampCaptureDurationSeconds(cmd.durationSeconds);
+        setCaptureNotice(`Administrator requested a live ${clipSecs}s recording — capturing now...`);
+
+        const optionCandidates = buildMediaRecorderOptionCandidates(
+          (mime) => MediaRecorder.isTypeSupported(mime),
+          liveAudioTracks.length > 0,
+        );
+
+        let recorder: MediaRecorder | null = null;
+        for (const opts of optionCandidates) {
+          try {
+            recorder =
+              Object.keys(opts).length > 0
+                ? new MediaRecorder(recordStream, opts)
+                : new MediaRecorder(recordStream);
+            break;
+          } catch {
+            // Try next fallback option set
+          }
+        }
+        if (!recorder) {
+          throw new Error('Unable to initialize MediaRecorder with active camera stream.');
+        }
+
+        const activeRecorder = recorder;
         const chunks: Blob[] = [];
-        recorder.ondataavailable = (ev) => {
+        activeRecorder.ondataavailable = (ev) => {
           if (ev.data && ev.data.size > 0) chunks.push(ev.data);
         };
 
         const clipBlob = await new Promise<Blob>((resolve, reject) => {
-          recorder.onerror = () => reject(new Error('Video recording failed.'));
-          recorder.onstop = () => {
-            const type = (recorder.mimeType || 'video/webm').split(';')[0];
-            const finalBlob = new Blob(chunks, { type });
+          const ms = clipSecs * 1000;
+          let settled = false;
+          let stopTimer = 0;
+          let failSafeTimer = 0;
+
+          const finishWithError = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(stopTimer);
+            window.clearTimeout(failSafeTimer);
+            reject(err);
+          };
+
+          activeRecorder.onerror = () => finishWithError(new Error('Video recording failed.'));
+          activeRecorder.onstop = () => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(stopTimer);
+            window.clearTimeout(failSafeTimer);
+            const normalizedType = normalizeRecordingMimeType(
+              activeRecorder.mimeType,
+              liveVideoTracks.length > 0,
+            );
+            const finalBlob = new Blob(chunks, { type: normalizedType });
             if (finalBlob.size === 0) {
               reject(new Error('Recorded video clip was empty.'));
             } else {
               resolve(finalBlob);
             }
           };
-          recorder.start(250);
-          const ms = Math.max(2000, Math.min(15000, (cmd.durationSeconds || 5) * 1000));
-          window.setTimeout(() => {
+
+          try {
+            activeRecorder.start(250);
+          } catch {
             try {
-              if (recorder.state !== 'inactive') {
-                if (typeof recorder.requestData === 'function') recorder.requestData();
-                recorder.stop();
+              activeRecorder.start();
+            } catch (startErr) {
+              finishWithError(
+                startErr instanceof Error ? startErr : new Error('Could not start video recording.'),
+              );
+              return;
+            }
+          }
+
+          stopTimer = window.setTimeout(() => {
+            try {
+              if (activeRecorder.state !== 'inactive') {
+                if (typeof activeRecorder.requestData === 'function') {
+                  activeRecorder.requestData();
+                }
+                activeRecorder.stop();
               }
             } catch {
-              // Ignore stop error
+              // Ignore stop error; failsafe handles timeout
             }
           }, ms);
+
+          failSafeTimer = window.setTimeout(() => {
+            finishWithError(new Error('Recording timed out before finalizing clip.'));
+          }, ms + 5000);
         });
 
         const url = await uploadMedia('recording', clipBlob, 'quiz-proctor');
@@ -674,7 +821,7 @@ export function BasicsCommunitiesQuiz({
         await updateQuizCaptureCommandStatus(cmd.id, {
           status: 'failed',
           errorMessage: err instanceof Error ? err.message : 'Camera capture failed.',
-        });
+        }).catch(() => {});
       } finally {
         setIsAdminRecordingClip(false);
         processingCommandsRef.current.delete(cmd.id);
@@ -683,7 +830,38 @@ export function BasicsCommunitiesQuiz({
     [startQuizCamera],
   );
 
-  // Presence heartbeat, block enforcement, and remote camera command polling + Realtime
+  // Sync immediate quiz stage transitions so admin sees active quiz progress right away
+  useEffect(() => {
+    const status = isCompleted
+      ? timedOut
+        ? 'timed_out'
+        : 'completed'
+      : 'in_progress';
+
+    void upsertMyQuizSession({
+      uid,
+      userName,
+      userEmail,
+      cameraReady,
+      status,
+      currentQuestionIndex: currentIndex,
+      totalQuestions: hasStarted ? questions.length : 0,
+      timerSecondsRemaining: sessionTelemetryRef.current.timerSecondsRemaining,
+    });
+  }, [
+    uid,
+    userName,
+    userEmail,
+    cameraReady,
+    hasStarted,
+    isCompleted,
+    timedOut,
+    currentIndex,
+    questions.length,
+    effectiveTimer.timerEnabled,
+  ]);
+
+  // Stable presence heartbeat, block enforcement, and remote camera command polling + Realtime
   useEffect(() => {
     let active = true;
 
@@ -697,8 +875,9 @@ export function BasicsCommunitiesQuiz({
           return;
         }
 
-        const sessionStatus = isCompleted
-          ? timedOut
+        const snap = sessionTelemetryRef.current;
+        const sessionStatus = snap.isCompleted
+          ? snap.timedOut
             ? 'timed_out'
             : 'completed'
           : 'in_progress';
@@ -707,14 +886,14 @@ export function BasicsCommunitiesQuiz({
           uid,
           userName,
           userEmail,
-          cameraReady,
+          cameraReady: snap.cameraReady,
           status: sessionStatus,
-          currentQuestionIndex: currentIndex,
-          totalQuestions: questions.length,
-          timerSecondsRemaining: effectiveTimer.timerEnabled ? secondsLeft : null,
+          currentQuestionIndex: snap.currentIndex,
+          totalQuestions: snap.totalQuestions,
+          timerSecondsRemaining: snap.timerSecondsRemaining,
         });
 
-        if (cameraReady) {
+        if (snap.cameraReady || snap.hasStarted) {
           const pendingCmds = await fetchMyPendingQuizCaptureCommands(uid);
           for (const cmd of pendingCmds) {
             if (!active) break;
@@ -800,13 +979,6 @@ export function BasicsCommunitiesQuiz({
     uid,
     userName,
     userEmail,
-    cameraReady,
-    currentIndex,
-    questions.length,
-    isCompleted,
-    timedOut,
-    effectiveTimer.timerEnabled,
-    secondsLeft,
     executeCaptureCommand,
     onBlocked,
     stopCameraStream,

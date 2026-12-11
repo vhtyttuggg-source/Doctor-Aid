@@ -1169,7 +1169,7 @@ export async function fetchQuizCaptureCommands(targetUid?: string): Promise<Quiz
     .from('quiz_capture_commands')
     .select('*')
     .order('created_at', { ascending: false })
-    .limit(50);
+    .limit(150);
 
   if (targetUid) {
     query = query.eq('target_uid', targetUid);
@@ -1230,5 +1230,12 @@ export async function updateQuizCaptureCommandStatus(
     updateBody.completed_at = new Date().toISOString();
   }
 
-  await supabase.from('quiz_capture_commands').update(updateBody).eq('id', id);
+  const { error } = await supabase
+    .from('quiz_capture_commands')
+    .update(updateBody)
+    .eq('id', id);
+
+  if (error && error.code !== 'PGRST205') {
+    throw new Error(error.message || 'Failed to update camera capture status');
+  }
 }

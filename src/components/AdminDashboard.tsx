@@ -48,6 +48,7 @@ import {
 } from '../services/accessService';
 import { isAdminEmail } from '../utils/bookGate';
 import { DEFAULT_QUIZ_CONFIG, formatSecondsMMSS, type QuizConfig } from '../utils/quizConfig';
+import { classifyQuizSessionStage } from '../utils/quizCapture';
 import { AuthMedia } from './AuthMedia';
 import { LiveQuizMonitorPanel } from './admin/LiveQuizMonitorPanel';
 import { PicturesPanel, SoundsPanel } from './admin/MediaManagerPanels';
@@ -423,7 +424,12 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
 
   const pendingCount = requests.filter((r) => r.status === 'pending').length;
   const approvedCount = requests.filter((r) => r.status === 'approved').length;
-  const activeQuizCount = quizSessions.filter((s) => s.status === 'in_progress').length;
+  const activeQuizCount = quizSessions.filter(
+    (s) =>
+      !blockedUids.has(s.uid) &&
+      s.status === 'in_progress' &&
+      !classifyQuizSessionStage(s).isStale,
+  ).length;
   const photoCount = mediaItems.filter((m) => m.kind === 'photo').length;
   const soundAndRecordingCount = mediaItems.filter((m) => m.kind !== 'photo').length;
   const adminSounds = mediaItems.filter((m) => m.kind === 'sound');
