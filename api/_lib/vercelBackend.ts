@@ -235,6 +235,58 @@ export async function writeQuizConfigToDb(
   };
 }
 
+export async function listUsersFromDb(client: SupabaseClient) {
+  const { data, error } = await client
+    .from('users')
+    .select('uid, email, is_blocked, blocked_reason, blocked_at, created_at')
+    .order('created_at', { ascending: false })
+    .limit(200);
+
+  if (error) {
+    if (error.code === '42703' || error.code === 'PGRST204') {
+      const { data: fallbackData, error: fallbackError } = await client
+        .from('users')
+        .select('uid, email, created_at')
+        .order('created_at', { ascending: false })
+        .limit(200);
+
+      if (fallbackError) {
+        throw new Error(fallbackError.message || 'Failed to load users');
+      }
+
+      return (
+        (fallbackData ?? []) as Array<{ uid: string; email: string; created_at: string | null }>
+      ).map((row) => ({
+        uid: row.uid,
+        email: row.email,
+        isBlocked: false,
+        blockedReason: null,
+        blockedAt: null,
+        createdAt: row.created_at,
+      }));
+    }
+    throw new Error(error.message || 'Failed to load users');
+  }
+
+  return (
+    (data ?? []) as Array<{
+      uid: string;
+      email: string;
+      is_blocked?: boolean;
+      blocked_reason?: string | null;
+      blocked_at?: string | null;
+      created_at: string | null;
+    }>
+  ).map((row) => ({
+    uid: row.uid,
+    email: row.email,
+    isBlocked: Boolean(row.is_blocked),
+    blockedReason: row.blocked_reason ?? null,
+    blockedAt: row.blocked_at ?? null,
+    createdAt: row.created_at,
+  }));
+}
+
 export function buildMediaFilename(
   kind: 'photo' | 'recording' | 'sound',
   ext: string,

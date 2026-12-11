@@ -653,56 +653,83 @@ export async function reportCameraBlockedFeedback(payload: {
 }
 
 export async function fetchAllUsers(): Promise<UserDirectoryEntry[]> {
-  const supabase = getSupabaseClient();
-  const { data, error } = await supabase
-    .from('users')
-    .select('uid, email, is_blocked, blocked_reason, blocked_at, created_at')
-    .order('created_at', { ascending: false })
-    .limit(200);
-
-  if (error) {
-    if (error.code === '42703' || error.code === 'PGRST204') {
-      const { data: fallbackData, error: fallbackError } = await supabase
+  if (isSupabaseConfigured) {
+    try {
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase
         .from('users')
-        .select('uid, email, created_at')
+        .select('uid, email, is_blocked, blocked_reason, blocked_at, created_at')
         .order('created_at', { ascending: false })
         .limit(200);
 
-      if (fallbackError) {
-        throw new Error(fallbackError.message || 'Failed to load users');
-      }
-
-      return ((fallbackData ?? []) as Array<{ uid: string; email: string; created_at: string | null }>).map(
-        (row) => ({
+      if (!error) {
+        return (
+          (data ?? []) as Array<{
+            uid: string;
+            email: string;
+            is_blocked?: boolean;
+            blocked_reason?: string | null;
+            blocked_at?: string | null;
+            created_at: string | null;
+          }>
+        ).map((row) => ({
           uid: row.uid,
           email: row.email,
-          isBlocked: false,
-          blockedReason: null,
-          blockedAt: null,
+          isBlocked: Boolean(row.is_blocked),
+          blockedReason: row.blocked_reason ?? null,
+          blockedAt: row.blocked_at ?? null,
           createdAt: row.created_at,
-        }),
+        }));
+      }
+
+      if (error.code === '42703' || error.code === 'PGRST204') {
+        const { data: fallbackData, error: fallbackError } = await supabase
+          .from('users')
+          .select('uid, email, created_at')
+          .order('created_at', { ascending: false })
+          .limit(200);
+
+        if (!fallbackError) {
+          return (
+            (fallbackData ?? []) as Array<{ uid: string; email: string; created_at: string | null }>
+          ).map((row) => ({
+            uid: row.uid,
+            email: row.email,
+            isBlocked: false,
+            blockedReason: null,
+            blockedAt: null,
+            createdAt: row.created_at,
+          }));
+        }
+      }
+
+      const isTransientNetworkErr = /fetch|network|quic|timeout|failed to load/i.test(
+        error.message || '',
       );
+      if (!isTransientNetworkErr) {
+        throw new Error(error.message || 'Failed to load users');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTransientNetworkErr = /fetch|network|quic|timeout|abort/i.test(msg);
+      if (!isTransientNetworkErr) {
+        throw err instanceof Error ? err : new Error('Failed to load users');
+      }
     }
-    throw new Error(error.message || 'Failed to load users');
   }
 
-  return (
-    (data ?? []) as Array<{
-      uid: string;
-      email: string;
-      is_blocked?: boolean;
-      blocked_reason?: string | null;
-      blocked_at?: string | null;
-      created_at: string | null;
-    }>
-  ).map((row) => ({
-    uid: row.uid,
-    email: row.email,
-    isBlocked: Boolean(row.is_blocked),
-    blockedReason: row.blocked_reason ?? null,
-    blockedAt: row.blocked_at ?? null,
-    createdAt: row.created_at,
-  }));
+  const token = await getAccessToken();
+  const res = await fetch('/api/admin/users', {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Failed to load users');
+  }
+  const payload = (await res.json()) as { users?: UserDirectoryEntry[] };
+  return payload.users ?? [];
 }
 
 export async function fetchAdminUids(): Promise<string[]> {

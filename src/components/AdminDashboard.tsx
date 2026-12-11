@@ -85,24 +85,32 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
 
   const loadWorkspaceData = useCallback(async () => {
     try {
-      const [reqList, userList, adminList, mediaList, loadedQuiz, sessionsList, commandsList] =
-        await Promise.all([
-          fetchAllAccessRequests(),
-          fetchAllUsers(),
-          fetchAdminUids(),
-          fetchAdminMedia(),
-          fetchQuizConfig(),
-          fetchActiveQuizSessions(),
-          fetchQuizCaptureCommands(),
-        ]);
-      setRequests(reqList);
-      setUsers(userList);
-      setAdminUids(adminList);
-      setMediaItems(mediaList);
-      setQuizConfig(loadedQuiz);
-      setQuizSessions(sessionsList);
-      setCaptureCommands(commandsList);
-      setActionError(null);
+      const results = await Promise.allSettled([
+        fetchAllAccessRequests(),
+        fetchAllUsers(),
+        fetchAdminUids(),
+        fetchAdminMedia(),
+        fetchQuizConfig(),
+        fetchActiveQuizSessions(),
+        fetchQuizCaptureCommands(),
+      ]);
+
+      const [reqRes, userRes, adminRes, mediaRes, quizRes, sessionsRes, commandsRes] = results;
+      const errors: string[] = [];
+
+      if (reqRes.status === 'fulfilled') setRequests(reqRes.value);
+      else errors.push(reqRes.reason instanceof Error ? reqRes.reason.message : 'Failed to load approvals');
+
+      if (userRes.status === 'fulfilled') setUsers(userRes.value);
+      else errors.push(userRes.reason instanceof Error ? userRes.reason.message : 'Failed to load users');
+
+      if (adminRes.status === 'fulfilled') setAdminUids(adminRes.value);
+      if (mediaRes.status === 'fulfilled') setMediaItems(mediaRes.value);
+      if (quizRes.status === 'fulfilled') setQuizConfig(quizRes.value);
+      if (sessionsRes.status === 'fulfilled') setQuizSessions(sessionsRes.value);
+      if (commandsRes.status === 'fulfilled') setCaptureCommands(commandsRes.value);
+
+      setActionError(errors.length > 0 ? errors[0] : null);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to load dashboard data.');
     } finally {
@@ -242,6 +250,8 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
         durationSeconds,
       });
       setCaptureCommands((prev) => [created, ...prev]);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to request camera capture.');
     } finally {
       setBusyActionId(null);
     }
