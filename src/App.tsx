@@ -65,23 +65,30 @@ export default function App() {
 
     let active = true;
 
-    void supabase.auth.getSession().then(({ data }) => {
-      if (!active) return;
-      const nextUser = data.session?.user ?? null;
-      setUser(nextUser);
-      setIsAdmin(
-        nextUser
-          ? isAdminEmail(
-              nextUser.email,
-              Boolean(nextUser.email_confirmed_at || nextUser.confirmed_at),
-            )
-          : false,
-      );
-      if (!nextUser) {
-        setAdminCheckedUid(null);
-      }
-      setAuthReady(true);
-    });
+    void supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!active) return;
+        const nextUser = data.session?.user ?? null;
+        setUser(nextUser);
+        setIsAdmin(
+          nextUser
+            ? isAdminEmail(
+                nextUser.email,
+                Boolean(nextUser.email_confirmed_at || nextUser.confirmed_at),
+              )
+            : false,
+        );
+        if (!nextUser) {
+          setAdminCheckedUid(null);
+        }
+        setAuthReady(true);
+      })
+      .catch(() => {
+        if (active) {
+          setAuthReady(true);
+        }
+      });
 
     const {
       data: { subscription },

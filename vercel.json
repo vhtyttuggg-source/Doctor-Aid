@@ -3,6 +3,10 @@
     {
       "source": "/favicon.ico",
       "destination": "/favicon.svg"
+    },
+    {
+      "source": "/((?!api/|assets/|favicon\\.svg|favicon\\.ico).*)",
+      "destination": "/index.html"
     }
   ],
   "headers": [

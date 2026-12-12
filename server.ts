@@ -229,7 +229,11 @@ async function startServer() {
 
       if (
         ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
-        !isTrustedOriginHeader(req.headers.origin, req.headers.host)
+        !isTrustedOriginHeader(
+          req.headers.origin,
+          req.headers.host,
+          req.headers['x-forwarded-host'],
+        )
       ) {
         res.status(403).json({ error: 'Untrusted request origin' });
         return;
@@ -259,6 +263,14 @@ async function startServer() {
       return;
     }
     res.status(204).end();
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.status(200).json({
+      ok: true,
+      status: 'ready',
+      timestamp: new Date().toISOString(),
+    });
   });
 
   app.post(
@@ -372,7 +384,10 @@ async function startServer() {
           const buf = Buffer.from((data as { data_base64: string }).data_base64, 'base64');
           res.setHeader('Content-Type', (data as { mime_type: string }).mime_type || 'audio/mpeg');
           res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+          res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
           res.setHeader('Cache-Control', 'private, no-store');
+          res.setHeader('Pragma', 'no-cache');
           res.send(buf);
           return;
         }
@@ -392,7 +407,10 @@ async function startServer() {
     const contentType = ext === '.webm' ? 'audio/webm' : EXT_CONTENT_TYPE[ext] || 'audio/mpeg';
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Pragma', 'no-cache');
     res.sendFile(filePath);
   });
 
@@ -427,7 +445,10 @@ async function startServer() {
             (data as { mime_type: string }).mime_type || 'application/octet-stream',
           );
           res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+          res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
           res.setHeader('Cache-Control', 'private, no-store');
+          res.setHeader('Pragma', 'no-cache');
           res.send(buf);
           return;
         }
@@ -447,7 +468,10 @@ async function startServer() {
     const contentType = EXT_CONTENT_TYPE[ext] || 'application/octet-stream';
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Pragma', 'no-cache');
     res.sendFile(filePath);
   });
 

@@ -22,7 +22,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     return;
   }
 
-  if (!isTrustedOriginHeader(req.headers.origin, req.headers.host)) {
+  if (!isTrustedOriginHeader(req.headers.origin, req.headers.host, req.headers['x-forwarded-host'])) {
     sendJson(res, 403, { error: 'Untrusted request origin' });
     return;
   }

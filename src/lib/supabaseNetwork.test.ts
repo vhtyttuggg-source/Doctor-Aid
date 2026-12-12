@@ -16,6 +16,7 @@ test('isTransientNetworkError identifies DNS, QUIC, connection closed, and offli
   assert.equal(isTransientNetworkError(new Error('net::ERR_NAME_NOT_RESOLVED')), true);
   assert.equal(isTransientNetworkError(new Error('net::ERR_CONNECTION_CLOSED')), true);
   assert.equal(isTransientNetworkError(new Error('net::ERR_QUIC_PROTOCOL_ERROR')), true);
+  assert.equal(isTransientNetworkError(new Error('Supabase request timed out')), true);
   assert.equal(
     isTransientNetworkError({ message: 'Supabase network temporarily unavailable' }),
     true,

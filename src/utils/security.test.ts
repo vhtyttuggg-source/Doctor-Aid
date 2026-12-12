@@ -53,11 +53,15 @@ test('isOwnedMediaPath restricts submitted photo and recording URLs strictly to 
   );
 });
 
-test('isTrustedOriginHeader validates matching same-host HTTP(S) origins and blocks foreign origins', () => {
+test('isTrustedOriginHeader validates matching same-host or forwarded-host HTTP(S) origins and blocks foreign origins', () => {
   assert.equal(isTrustedOriginHeader(undefined, 'example.com'), true);
   assert.equal(isTrustedOriginHeader('https://example.com', 'example.com'), true);
   assert.equal(isTrustedOriginHeader('http://localhost:3000', 'localhost:3000'), true);
-  assert.equal(isTrustedOriginHeader('https://evil.example', 'example.com'), false);
+  assert.equal(
+    isTrustedOriginHeader('https://doctor-aid-xi.vercel.app', 'internal.vercel.local', 'doctor-aid-xi.vercel.app'),
+    true,
+  );
+  assert.equal(isTrustedOriginHeader('https://evil.example', 'example.com', 'doctor-aid-xi.vercel.app'), false);
   assert.equal(isTrustedOriginHeader('null', 'example.com'), false);
 });
 

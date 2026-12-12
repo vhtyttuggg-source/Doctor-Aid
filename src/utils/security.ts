@@ -148,14 +148,34 @@ export function isOwnedMediaPath(
   return filenamePattern.test(filename);
 }
 
+function extractCandidateHosts(headerValue: string | string[] | undefined): string[] {
+  if (!headerValue) return [];
+  const rawList = Array.isArray(headerValue) ? headerValue : [headerValue];
+  const hosts: string[] = [];
+  for (const raw of rawList) {
+    for (const part of raw.split(',')) {
+      const cleaned = part.trim().toLowerCase();
+      if (cleaned) {
+        hosts.push(cleaned);
+      }
+    }
+  }
+  return hosts;
+}
+
 export function isTrustedOriginHeader(
   originHeader: string | undefined,
-  hostHeader: string | undefined,
+  hostHeader: string | string[] | undefined,
+  forwardedHostHeader?: string | string[] | undefined,
 ): boolean {
   if (!originHeader || !originHeader.trim()) {
     return true;
   }
-  if (!hostHeader || !hostHeader.trim()) {
+  const candidateHosts = [
+    ...extractCandidateHosts(hostHeader),
+    ...extractCandidateHosts(forwardedHostHeader),
+  ];
+  if (candidateHosts.length === 0) {
     return false;
   }
   try {
@@ -163,7 +183,8 @@ export function isTrustedOriginHeader(
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return false;
     }
-    return parsed.host.toLowerCase() === hostHeader.trim().toLowerCase();
+    const originHost = parsed.host.toLowerCase();
+    return candidateHosts.includes(originHost);
   } catch {
     return false;
   }

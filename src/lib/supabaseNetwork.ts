@@ -1,7 +1,7 @@
 export const SUPABASE_COOLDOWN_MS = 15_000;
 
 const TRANSIENT_NETWORK_PATTERN =
-  /failed to fetch|networkerror|network request failed|network|quic|name_not_resolved|connection_closed|connection_reset|internet_disconnected|timeout|load failed|err_failed|supabase network temporarily unavailable/i;
+  /failed to fetch|networkerror|network request failed|network|quic|name_not_resolved|connection_closed|connection_reset|internet_disconnected|timed out|err_timed_out|timeout|load failed|err_failed|supabase network temporarily unavailable/i;
 
 let networkPausedUntil = 0;
 
