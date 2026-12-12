@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
 import {
   AlertTriangle,
   Ban,
+  Camera,
   Check,
   CheckCircle2,
   ClipboardList,
   Clock,
+  Eye,
   Image as ImageIcon,
+  Loader2,
   LogOut,
   RotateCcw,
   Search,
@@ -19,7 +22,12 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { getSupabaseClient, supabase } from '../lib/supabase';
+import {
+  getSupabaseClient,
+  isSupabaseNetworkPaused,
+  isTransientNetworkError,
+  supabase,
+} from '../lib/supabase';
 import {
   blockUserAccount,
   createQuizCaptureCommand,
@@ -48,7 +56,11 @@ import {
 } from '../services/accessService';
 import { isAdminEmail } from '../utils/bookGate';
 import { DEFAULT_QUIZ_CONFIG, formatSecondsMMSS, type QuizConfig } from '../utils/quizConfig';
-import { classifyQuizSessionStage } from '../utils/quizCapture';
+import {
+  classifyQuizSessionStage,
+  getUserCaptureAvailability,
+  partitionUserCaptureCommands,
+} from '../utils/quizCapture';
 import { AuthMedia } from './AuthMedia';
 import { LiveQuizMonitorPanel } from './admin/LiveQuizMonitorPanel';
 import { PicturesPanel, SoundsPanel } from './admin/MediaManagerPanels';
@@ -82,7 +94,11 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
 
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [confirmRemoveUid, setConfirmRemoveUid] = useState<string | null>(null);
+  const [recordingSecondsByUid, setRecordingSecondsByUid] = useState<Record<string, number>>({});
+  const [expandedCaptureUid, setExpandedCaptureUid] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  const pollDelayMsRef = useRef(6000);
 
   const loadWorkspaceData = useCallback(async () => {
     try {
@@ -91,28 +107,43 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
         fetchAllUsers(),
         fetchAdminUids(),
         fetchAdminMedia(),
-        fetchQuizConfig(),
+        fetchQuizConfig({ forAdmin: true }),
         fetchActiveQuizSessions(),
         fetchQuizCaptureCommands(),
       ]);
 
       const [reqRes, userRes, adminRes, mediaRes, quizRes, sessionsRes, commandsRes] = results;
       const errors: string[] = [];
+      let sawNetworkError = isSupabaseNetworkPaused();
 
       if (reqRes.status === 'fulfilled') setRequests(reqRes.value);
-      else errors.push(reqRes.reason instanceof Error ? reqRes.reason.message : 'Failed to load approvals');
+      else {
+        if (isTransientNetworkError(reqRes.reason)) sawNetworkError = true;
+        errors.push(reqRes.reason instanceof Error ? reqRes.reason.message : 'Failed to load approvals');
+      }
 
       if (userRes.status === 'fulfilled') setUsers(userRes.value);
-      else errors.push(userRes.reason instanceof Error ? userRes.reason.message : 'Failed to load users');
+      else {
+        if (isTransientNetworkError(userRes.reason)) sawNetworkError = true;
+        errors.push(userRes.reason instanceof Error ? userRes.reason.message : 'Failed to load users');
+      }
 
       if (adminRes.status === 'fulfilled') setAdminUids(adminRes.value);
       if (mediaRes.status === 'fulfilled') setMediaItems(mediaRes.value);
-      if (quizRes.status === 'fulfilled') setQuizConfig(quizRes.value);
+      if (quizRes.status === 'fulfilled') {
+        setQuizConfig((prev) =>
+          prev.updatedAt === quizRes.value.updatedAt ? prev : quizRes.value,
+        );
+      }
       if (sessionsRes.status === 'fulfilled') setQuizSessions(sessionsRes.value);
       if (commandsRes.status === 'fulfilled') setCaptureCommands(commandsRes.value);
 
+      pollDelayMsRef.current = sawNetworkError ? 20_000 : 6_000;
       setActionError(errors.length > 0 ? errors[0] : null);
     } catch (err) {
+      if (isTransientNetworkError(err) || isSupabaseNetworkPaused()) {
+        pollDelayMsRef.current = 20_000;
+      }
       setActionError(err instanceof Error ? err.message : 'Failed to load dashboard data.');
     } finally {
       setLoading(false);
@@ -120,12 +151,30 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
   }, []);
 
   useEffect(() => {
-    void loadWorkspaceData();
-    const timer = window.setInterval(() => {
-      void loadWorkspaceData();
-    }, 6000);
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        if (hidden || offline) {
+          scheduleNext();
+          return;
+        }
+        void loadWorkspaceData().finally(scheduleNext);
+      }, pollDelayMsRef.current);
+    };
+
+    void loadWorkspaceData().finally(scheduleNext);
+
     return () => {
-      window.clearInterval(timer);
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
     };
   }, [loadWorkspaceData]);
 
@@ -164,7 +213,11 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
           void loadWorkspaceData();
         },
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          void supabase?.removeChannel(channel);
+        }
+      });
 
     return () => {
       void supabase?.removeChannel(channel);
@@ -321,6 +374,8 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
       timerMode: quizConfig.timerMode,
       timerSeconds: quizConfig.timerSeconds,
       paperTimers: quizConfig.paperTimers,
+      activePapers: quizConfig.activePapers,
+      activePaperSlots: quizConfig.activePaperSlots,
       timerSoundUrl: soundUrl,
       questions: quizConfig.questions,
     });
@@ -342,6 +397,12 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
     for (const u of users) map.set(u.uid, u);
     return map;
   }, [users]);
+
+  const sessionByUid = useMemo(() => {
+    const map = new Map<string, QuizSessionEntry>();
+    for (const s of quizSessions) map.set(s.uid, s);
+    return map;
+  }, [quizSessions]);
 
   const adminUidSet = useMemo(() => new Set(adminUids), [adminUids]);
 
@@ -649,6 +710,23 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                     const isBusy =
                       busyActionId === `review:${req.uid}` || busyActionId === `block:${req.uid}`;
                     const isBlocked = req.status === 'blocked' || blockedUids.has(req.uid);
+                    const liveSession = sessionByUid.get(req.uid);
+                    const captureSummary = partitionUserCaptureCommands(captureCommands, req.uid);
+                    const activeCmd = captureSummary.activeCommand;
+                    const latestCmd = captureSummary.latestAny;
+                    const availability = getUserCaptureAvailability(
+                      liveSession,
+                      isBlocked,
+                      activeCmd,
+                    );
+                    const isSendingPhoto = busyActionId === `capture:photo:${req.uid}`;
+                    const isSendingVideo = busyActionId === `capture:video:${req.uid}`;
+                    const isCaptureDisabled =
+                      !availability.canTriggerCapture || isSendingPhoto || isSendingVideo;
+                    const selectedSecs = recordingSecondsByUid[req.uid] ?? 5;
+                    const isUserAdmin =
+                      isAdminEmail(req.email, true) || adminUidSet.has(req.uid);
+
                     return (
                       <article
                         key={req.uid}
@@ -670,7 +748,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                               )}
                             </div>
 
-                            <div className="flex items-center gap-1.5 text-xs font-medium">
+                            <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
                               {isBlocked ? (
                                 <span className="inline-flex items-center gap-1 text-red-700">
                                   <Ban className="w-3.5 h-3.5" />
@@ -692,6 +770,12 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                                   Waiting in Waiting Room
                                 </span>
                               )}
+                              {!isUserAdmin && availability.isCameraLive && (
+                                <>
+                                  <span aria-hidden="true" className="text-neutral-300">·</span>
+                                  <span className="text-emerald-700">Live Camera Active</span>
+                                </>
+                              )}
                             </div>
 
                             <p className="text-sm text-neutral-700 pt-1 whitespace-pre-wrap">
@@ -700,6 +784,65 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {!isUserAdmin && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isCaptureDisabled}
+                                  title={
+                                    availability.disabledReason ??
+                                    `Capture a live image for ${req.name || req.email}`
+                                  }
+                                  onClick={() => void handleTriggerQuizCapture(req.uid, 'photo')}
+                                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-neutral-900 text-white text-xs font-medium hover:bg-neutral-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                                >
+                                  {isSendingPhoto || activeCmd?.commandType === 'photo' ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Camera className="w-3.5 h-3.5" />
+                                  )}
+                                  Capture Image
+                                </button>
+
+                                <div className="inline-flex items-center rounded-lg border border-neutral-200 bg-white overflow-hidden">
+                                  <select
+                                    aria-label={`Recording duration for ${req.name || req.email}`}
+                                    value={selectedSecs}
+                                    disabled={isCaptureDisabled}
+                                    onChange={(e) =>
+                                      setRecordingSecondsByUid((prev) => ({
+                                        ...prev,
+                                        [req.uid]: Number(e.target.value),
+                                      }))
+                                    }
+                                    className="px-2 py-2 bg-neutral-50 border-r border-neutral-200 text-xs font-mono tabular-nums text-neutral-800 focus:outline-none disabled:opacity-40 cursor-pointer"
+                                  >
+                                    <option value={5}>5s</option>
+                                    <option value={10}>10s</option>
+                                    <option value={15}>15s</option>
+                                  </select>
+                                  <button
+                                    type="button"
+                                    disabled={isCaptureDisabled}
+                                    title={
+                                      availability.disabledReason ??
+                                      `Record a ${selectedSecs}s clip for ${req.name || req.email}`
+                                    }
+                                    onClick={() =>
+                                      void handleTriggerQuizCapture(req.uid, 'video', selectedSecs)
+                                    }
+                                    className="inline-flex items-center gap-1.5 px-3 py-2 text-neutral-900 text-xs font-medium hover:bg-neutral-50 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                                  >
+                                    {isSendingVideo || activeCmd?.commandType === 'video' ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <Video className="w-3.5 h-3.5 text-red-600" />
+                                    )}
+                                    Record
+                                  </button>
+                                </div>
+                              </>
+                            )}
                             <button
                               type="button"
                               disabled={isBusy || req.status === 'approved'}
@@ -742,6 +885,25 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                           </div>
                         </div>
 
+                        {latestCmd && (activeCmd || latestCmd.status === 'failed') && (
+                          <div
+                            className={`rounded-lg border px-3 py-2 text-xs flex items-center justify-between gap-2 ${
+                              latestCmd.status === 'failed'
+                                ? 'bg-red-50 border-red-200 text-red-800'
+                                : 'bg-amber-50 border-amber-200 text-amber-900'
+                            }`}
+                          >
+                            <span className="truncate">
+                              {latestCmd.status === 'failed'
+                                ? `${latestCmd.commandType === 'photo' ? 'Image capture' : 'Recording'} failed: ${latestCmd.errorMessage || 'Camera capture failed.'}`
+                                : `${latestCmd.commandType === 'photo' ? 'Capturing live image' : `Recording ${latestCmd.durationSeconds}s clip`}...`}
+                            </span>
+                            <span className="font-mono tabular-nums text-[11px] shrink-0">
+                              {new Date(latestCmd.createdAt).toLocaleTimeString()}
+                            </span>
+                          </div>
+                        )}
+
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
                           <div className="space-y-1">
                             <p className="text-xs font-medium text-neutral-600">User Picture</p>
@@ -762,6 +924,48 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                             />
                           </div>
                         </div>
+
+                        {(captureSummary.latestCompletedPhoto?.resultMediaUrl ||
+                          captureSummary.latestCompletedRecording?.resultMediaUrl) && (
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-neutral-100">
+                            {captureSummary.latestCompletedPhoto?.resultMediaUrl && (
+                              <div className="space-y-1">
+                                <p className="text-xs font-medium text-emerald-700">
+                                  Latest Captured Image (
+                                  {new Date(
+                                    captureSummary.latestCompletedPhoto.completedAt ||
+                                      captureSummary.latestCompletedPhoto.createdAt,
+                                  ).toLocaleTimeString()}
+                                  )
+                                </p>
+                                <AuthMedia
+                                  kind="photo"
+                                  url={captureSummary.latestCompletedPhoto.resultMediaUrl}
+                                  alt={`Latest live captured image for ${req.name}`}
+                                  className="w-full h-44 object-cover rounded-lg border border-neutral-200 bg-neutral-100"
+                                />
+                              </div>
+                            )}
+                            {captureSummary.latestCompletedRecording?.resultMediaUrl && (
+                              <div className="space-y-1">
+                                <p className="text-xs font-medium text-emerald-700">
+                                  Latest Recorded Clip ({captureSummary.latestCompletedRecording.durationSeconds}s ·{' '}
+                                  {new Date(
+                                    captureSummary.latestCompletedRecording.completedAt ||
+                                      captureSummary.latestCompletedRecording.createdAt,
+                                  ).toLocaleTimeString()}
+                                  )
+                                </p>
+                                <AuthMedia
+                                  kind="recording"
+                                  url={captureSummary.latestCompletedRecording.resultMediaUrl}
+                                  alt={`Latest live recording for ${req.name}`}
+                                  className="w-full h-44 object-cover rounded-lg border border-neutral-200 bg-neutral-950"
+                                />
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </article>
                     );
                   })}
@@ -877,12 +1081,36 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-neutral-200">
-                      {filteredUsers.map((row) => {
+                      {filteredUsers.flatMap((row) => {
                         const req = row.request;
                         const isReviewing = busyActionId === `review:${row.uid}`;
                         const isRemoving = busyActionId === `remove-req:${row.uid}`;
                         const isBlocking = busyActionId === `block:${row.uid}`;
-                        return (
+                        const isSendingPhoto = busyActionId === `capture:photo:${row.uid}`;
+                        const isSendingVideo = busyActionId === `capture:video:${row.uid}`;
+
+                        const liveSession = sessionByUid.get(row.uid);
+                        const captureSummary = partitionUserCaptureCommands(
+                          captureCommands,
+                          row.uid,
+                        );
+                        const activeCmd = captureSummary.activeCommand;
+                        const latestCmd = captureSummary.latestAny;
+                        const availability = getUserCaptureAvailability(
+                          liveSession,
+                          row.isBlocked,
+                          activeCmd,
+                        );
+                        const isCaptureDisabled =
+                          !availability.canTriggerCapture || isSendingPhoto || isSendingVideo;
+                        const selectedSecs = recordingSecondsByUid[row.uid] ?? 5;
+                        const hasCompletedCapture = Boolean(
+                          captureSummary.latestCompletedPhoto?.resultMediaUrl ||
+                            captureSummary.latestCompletedRecording?.resultMediaUrl,
+                        );
+                        const isExpanded = expandedCaptureUid === row.uid;
+
+                        const rows = [
                           <tr key={row.uid} className="hover:bg-neutral-50/70">
                             <td className="py-3 px-4">
                               <p className="font-medium text-neutral-900">
@@ -891,6 +1119,29 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                               <p className="text-neutral-500">
                                 {row.email} · <span className="font-mono">{row.uid.slice(0, 8)}</span>
                               </p>
+                              {!row.isAdmin && (
+                                <p className="mt-0.5 text-[11px]">
+                                  {activeCmd ? (
+                                    <span className="text-amber-700 font-medium">
+                                      {activeCmd.commandType === 'photo'
+                                        ? 'Capturing live image...'
+                                        : `Recording ${activeCmd.durationSeconds}s clip...`}
+                                    </span>
+                                  ) : latestCmd?.status === 'failed' ? (
+                                    <span className="text-red-700">
+                                      Capture failed: {latestCmd.errorMessage || 'Camera error'}
+                                    </span>
+                                  ) : availability.isCameraLive ? (
+                                    <span className="text-emerald-700 font-medium">
+                                      Camera live
+                                    </span>
+                                  ) : (
+                                    <span className="text-neutral-400">
+                                      {availability.disabledReason || 'Camera offline'}
+                                    </span>
+                                  )}
+                                </p>
+                              )}
                             </td>
                             <td className="py-3 px-4 font-medium text-neutral-700">
                               {row.isAdmin ? 'Admin' : 'Member'}
@@ -929,13 +1180,88 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                             </td>
                             <td className="py-3 px-4 text-right">
                               {!row.isAdmin ? (
-                                <div className="inline-flex items-center justify-end gap-1.5">
+                                <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isCaptureDisabled}
+                                    title={
+                                      availability.disabledReason ??
+                                      `Capture live image for ${row.name || row.email}`
+                                    }
+                                    aria-label={`Capture image for ${row.email}`}
+                                    onClick={() => void handleTriggerQuizCapture(row.uid, 'photo')}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-neutral-900 text-white font-medium hover:bg-neutral-800 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+                                  >
+                                    {isSendingPhoto || activeCmd?.commandType === 'photo' ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Camera className="w-3 h-3" />
+                                    )}
+                                    Capture Image
+                                  </button>
+
+                                  <div className="inline-flex items-center rounded-md border border-neutral-200 bg-white overflow-hidden">
+                                    <select
+                                      aria-label={`Recording duration for ${row.email}`}
+                                      value={selectedSecs}
+                                      disabled={isCaptureDisabled}
+                                      onChange={(e) =>
+                                        setRecordingSecondsByUid((prev) => ({
+                                          ...prev,
+                                          [row.uid]: Number(e.target.value),
+                                        }))
+                                      }
+                                      className="px-1.5 py-1 bg-neutral-50 border-r border-neutral-200 text-[11px] font-mono tabular-nums text-neutral-800 focus:outline-none disabled:opacity-40 cursor-pointer"
+                                    >
+                                      <option value={5}>5s</option>
+                                      <option value={10}>10s</option>
+                                      <option value={15}>15s</option>
+                                    </select>
+                                    <button
+                                      type="button"
+                                      disabled={isCaptureDisabled}
+                                      title={
+                                        availability.disabledReason ??
+                                        `Record ${selectedSecs}s clip for ${row.name || row.email}`
+                                      }
+                                      aria-label={`Record video for ${row.email}`}
+                                      onClick={() =>
+                                        void handleTriggerQuizCapture(
+                                          row.uid,
+                                          'video',
+                                          selectedSecs,
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 text-neutral-900 font-medium hover:bg-neutral-50 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+                                    >
+                                      {isSendingVideo || activeCmd?.commandType === 'video' ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                      ) : (
+                                        <Video className="w-3 h-3 text-red-600" />
+                                      )}
+                                      Record
+                                    </button>
+                                  </div>
+
+                                  {hasCompletedCapture && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedCaptureUid(isExpanded ? null : row.uid)
+                                      }
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 bg-white text-neutral-700 font-medium hover:bg-neutral-50 whitespace-nowrap shrink-0 cursor-pointer"
+                                    >
+                                      <Eye className="w-3 h-3" />
+                                      {isExpanded ? 'Hide' : 'View Capture'}
+                                    </button>
+                                  )}
+
                                   {req && req.status !== 'approved' && !row.isBlocked && (
                                     <button
                                       type="button"
                                       disabled={isReviewing || isBlocking}
                                       onClick={() => void handleDecision(row.uid, 'approved')}
-                                      className="px-2.5 py-1 rounded-md bg-emerald-600 text-white font-medium hover:bg-emerald-700 disabled:opacity-40 cursor-pointer"
+                                      className="px-2.5 py-1 rounded-md bg-emerald-600 text-white font-medium hover:bg-emerald-700 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
                                     >
                                       Approve
                                     </button>
@@ -945,7 +1271,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                                       type="button"
                                       disabled={isReviewing || isBlocking}
                                       onClick={() => void handleDecision(row.uid, 'rejected')}
-                                      className="px-2.5 py-1 rounded-md border border-neutral-200 text-neutral-700 font-medium hover:bg-neutral-50 disabled:opacity-40 cursor-pointer"
+                                      className="px-2.5 py-1 rounded-md border border-neutral-200 text-neutral-700 font-medium hover:bg-neutral-50 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
                                     >
                                       Deny
                                     </button>
@@ -955,7 +1281,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                                       type="button"
                                       disabled={isBlocking}
                                       onClick={() => void handleUnblockUser(row.uid)}
-                                      className="px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-emerald-800 font-medium hover:bg-emerald-100 disabled:opacity-40 cursor-pointer"
+                                      className="px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-emerald-800 font-medium hover:bg-emerald-100 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
                                     >
                                       Unblock
                                     </button>
@@ -964,7 +1290,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                                       type="button"
                                       disabled={isBlocking}
                                       onClick={() => void handleBlockUser(row.uid)}
-                                      className="px-2.5 py-1 rounded-md bg-red-600 text-white font-medium hover:bg-red-700 disabled:opacity-40 cursor-pointer"
+                                      className="px-2.5 py-1 rounded-md bg-red-600 text-white font-medium hover:bg-red-700 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
                                     >
                                       Block
                                     </button>
@@ -975,7 +1301,7 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                                         type="button"
                                         disabled={isRemoving}
                                         onClick={() => void handleRemoveAccessRequest(row.uid)}
-                                        className="px-2.5 py-1 rounded-md bg-red-700 text-white font-medium hover:bg-red-800 disabled:opacity-40 cursor-pointer"
+                                        className="px-2.5 py-1 rounded-md bg-red-700 text-white font-medium hover:bg-red-800 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
                                       >
                                         {isRemoving ? 'Resetting...' : 'Confirm Reset'}
                                       </button>
@@ -1000,8 +1326,59 @@ export function AdminDashboard({ adminUser, onResetToBook }: AdminDashboardProps
                                 <span className="text-neutral-400">Protected</span>
                               )}
                             </td>
-                          </tr>
-                        );
+                          </tr>,
+                        ];
+
+                        if (isExpanded && hasCompletedCapture) {
+                          rows.push(
+                            <tr key={`${row.uid}-captures`} className="bg-neutral-50/70">
+                              <td colSpan={5} className="px-4 py-4">
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                  {captureSummary.latestCompletedPhoto?.resultMediaUrl && (
+                                    <div className="space-y-1.5">
+                                      <p className="font-medium text-neutral-800">
+                                        Latest Captured Image ·{' '}
+                                        <span className="text-neutral-500 font-mono tabular-nums">
+                                          {new Date(
+                                            captureSummary.latestCompletedPhoto.completedAt ||
+                                              captureSummary.latestCompletedPhoto.createdAt,
+                                          ).toLocaleTimeString()}
+                                        </span>
+                                      </p>
+                                      <AuthMedia
+                                        kind="photo"
+                                        url={captureSummary.latestCompletedPhoto.resultMediaUrl}
+                                        alt={`Latest captured image for ${row.name || row.email}`}
+                                        className="w-full max-w-md h-44 object-cover rounded-lg border border-neutral-200 bg-neutral-100"
+                                      />
+                                    </div>
+                                  )}
+                                  {captureSummary.latestCompletedRecording?.resultMediaUrl && (
+                                    <div className="space-y-1.5">
+                                      <p className="font-medium text-neutral-800">
+                                        Latest Recording ({captureSummary.latestCompletedRecording.durationSeconds}s) ·{' '}
+                                        <span className="text-neutral-500 font-mono tabular-nums">
+                                          {new Date(
+                                            captureSummary.latestCompletedRecording.completedAt ||
+                                              captureSummary.latestCompletedRecording.createdAt,
+                                          ).toLocaleTimeString()}
+                                        </span>
+                                      </p>
+                                      <AuthMedia
+                                        kind="recording"
+                                        url={captureSummary.latestCompletedRecording.resultMediaUrl}
+                                        alt={`Latest recording for ${row.name || row.email}`}
+                                        className="w-full max-w-md h-44 object-cover rounded-lg border border-neutral-200 bg-neutral-950"
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>,
+                          );
+                        }
+
+                        return rows;
                       })}
                     </tbody>
                   </table>

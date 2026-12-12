@@ -48,3 +48,32 @@ body {
     animation: none;
   }
 }
+
+.protected-no-capture {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.protected-no-capture input,
+.protected-no-capture textarea,
+.protected-no-capture select {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.protected-print-warning {
+  display: none;
+}
+
+@media print {
+  .protected-session-content {
+    display: none !important;
+  }
+
+  .protected-print-warning {
+    display: flex !important;
+  }
+}
+

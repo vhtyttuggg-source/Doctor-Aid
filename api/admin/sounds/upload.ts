@@ -1,3 +1,4 @@
+import { isTrustedOriginHeader, validateMediaPayloadBytes } from '../../../src/utils/security.ts';
 import {
   authenticateRequest,
   buildMediaFilename,
@@ -18,6 +19,11 @@ export const config = {
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<void> {
   if (req.method !== 'POST') {
     sendJson(res, 405, { error: 'Method not allowed' });
+    return;
+  }
+
+  if (!isTrustedOriginHeader(req.headers.origin, req.headers.host)) {
+    sendJson(res, 403, { error: 'Untrusted request origin' });
     return;
   }
 
@@ -46,6 +52,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
   if (bodyBuffer.length === 0) {
     sendJson(res, 400, { error: 'Empty sound payload' });
+    return;
+  }
+
+  const byteCheck = validateMediaPayloadBytes('sound', rawContentType, bodyBuffer);
+  if (!byteCheck.valid) {
+    sendJson(res, 415, { error: byteCheck.error || 'Invalid uploaded audio file signature' });
     return;
   }
 

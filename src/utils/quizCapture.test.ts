@@ -5,6 +5,7 @@ import {
   buildMediaRecorderOptionCandidates,
   clampCaptureDurationSeconds,
   classifyQuizSessionStage,
+  getUserCaptureAvailability,
   isCaptureCommandActive,
   normalizeRecordingMimeType,
   partitionUserCaptureCommands,
@@ -152,3 +153,55 @@ test('classifyQuizSessionStage distinguishes active quiz takers from pre-start s
     { stage: 'taking_quiz', isStale: true, isActivelyInQuiz: false },
   );
 });
+
+test('getUserCaptureAvailability enables capture only for live unblocked non-busy camera sessions', () => {
+  const now = 9_000_000;
+  const activeSession = {
+    cameraReady: true,
+    status: 'in_progress' as const,
+    lastSeenAt: new Date(now - 2_000).toISOString(),
+  };
+
+  assert.equal(getUserCaptureAvailability(activeSession, false, null, now).canTriggerCapture, true);
+  assert.equal(getUserCaptureAvailability(activeSession, true, null, now).canTriggerCapture, false);
+  assert.equal(getUserCaptureAvailability(null, false, null, now).canTriggerCapture, false);
+  assert.equal(
+    getUserCaptureAvailability(
+      { cameraReady: false, status: 'in_progress', lastSeenAt: new Date(now - 2_000).toISOString() },
+      false,
+      null,
+      now,
+    ).canTriggerCapture,
+    false,
+  );
+  assert.equal(
+    getUserCaptureAvailability(
+      { cameraReady: true, status: 'in_progress', lastSeenAt: new Date(now - 60_000).toISOString() },
+      false,
+      null,
+      now,
+    ).canTriggerCapture,
+    false,
+  );
+  assert.equal(
+    getUserCaptureAvailability(
+      activeSession,
+      false,
+      {
+        id: 'cmd-1',
+        targetUid: 'u1',
+        commandType: 'photo',
+        durationSeconds: 5,
+        status: 'capturing',
+        requestedBy: 'admin',
+        resultMediaUrl: null,
+        errorMessage: null,
+        createdAt: new Date(now - 1_000).toISOString(),
+        completedAt: null,
+      },
+      now,
+    ).canTriggerCapture,
+    false,
+  );
+});
+

@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
-  KeyRound,
   Loader2,
   LogOut,
   Mail,
@@ -20,6 +19,12 @@ import {
   uploadMedia,
 } from '../services/accessService';
 import { validateVerificationForm } from '../utils/bookGate';
+import {
+  isValidOtpCode,
+  maskEmail,
+  OTP_CODE_LENGTH,
+  sanitizeOtpInput,
+} from '../utils/privacy';
 
 interface VerificationGateModalProps {
   onClose: () => void;
@@ -64,10 +69,7 @@ export function VerificationGateModal({
   const [name, setName] = useState('');
   const [info, setInfo] = useState('');
   const [email, setEmail] = useState(initialUser?.email ?? '');
-  const [password, setPassword] = useState('');
   const [otpCode, setOtpCode] = useState('');
-  const [signInMethod, setSignInMethod] = useState<'code' | 'password'>('code');
-  const [passwordMode, setPasswordMode] = useState<'signin' | 'signup'>('signin');
   const [isAdminSignInMode, setIsAdminSignInMode] = useState(false);
   const [codeSentTo, setCodeSentTo] = useState<string | null>(null);
 
@@ -473,7 +475,7 @@ export function VerificationGateModal({
         if (error.status === 429 || /rate limit|too many|security purposes/i.test(error.message)) {
           setResendCooldown(60);
           throw new Error(
-            'Email rate limit reached (429). Please wait 60 seconds before requesting another code, or sign in with Password.',
+            'Email rate limit reached (429). Please wait 60 seconds before requesting another 8-digit verification code.',
           );
         }
         throw new Error(error.message);
@@ -482,7 +484,7 @@ export function VerificationGateModal({
       setCodeSentTo(trimmedEmail);
       setResendCooldown(60);
       if (isResend) {
-        setStatusNotice(`A new verification code was sent to ${trimmedEmail}.`);
+        setStatusNotice(`A new 8-digit verification code was sent to ${maskEmail(trimmedEmail)}.`);
       }
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Unable to send verification code.');
@@ -502,9 +504,9 @@ export function VerificationGateModal({
     setStatusNotice(null);
 
     const trimmedEmail = (codeSentTo || email).trim();
-    const trimmedCode = otpCode.replace(/\s+/g, '');
-    if (!EMAIL_PATTERN.test(trimmedEmail) || trimmedCode.length < 6) {
-      setSubmitError('Enter the verification code sent to your email.');
+    const trimmedCode = sanitizeOtpInput(otpCode);
+    if (!EMAIL_PATTERN.test(trimmedEmail) || !isValidOtpCode(trimmedCode)) {
+      setSubmitError('Enter the 8-digit verification code sent to your email.');
       return;
     }
 
@@ -524,65 +526,7 @@ export function VerificationGateModal({
       }
       onSubmitted();
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'Invalid or expired verification code.');
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const handlePasswordAuth = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSubmitError(null);
-    setStatusNotice(null);
-
-    if (!isSupabaseConfigured) {
-      setSubmitError(
-        'Supabase is not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in .env.',
-      );
-      return;
-    }
-
-    const trimmedEmail = email.trim();
-    if (!EMAIL_PATTERN.test(trimmedEmail)) {
-      setSubmitError('Please enter a valid email address.');
-      return;
-    }
-    if (password.length < 6) {
-      setSubmitError('Password must be at least 6 characters.');
-      return;
-    }
-
-    setIsSubmitting(true);
-    try {
-      const supabase = getSupabaseClient();
-      if (passwordMode === 'signup' && !isAdminSignInMode) {
-        const { data, error } = await supabase.auth.signUp({
-          email: trimmedEmail,
-          password,
-          options: {
-            emailRedirectTo: window.location.origin,
-          },
-        });
-        if (error) {
-          throw new Error(error.message);
-        }
-        if (!data.session) {
-          setStatusNotice('Account created. Check your email to confirm, then sign in.');
-          setPasswordMode('signin');
-          return;
-        }
-      } else {
-        const { error } = await supabase.auth.signInWithPassword({
-          email: trimmedEmail,
-          password,
-        });
-        if (error) {
-          throw new Error(error.message);
-        }
-      }
-      onSubmitted();
-    } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'Unable to sign in.');
+      setSubmitError(err instanceof Error ? err.message : 'Invalid or expired 8-digit verification code.');
     } finally {
       setIsSubmitting(false);
     }
@@ -664,10 +608,15 @@ export function VerificationGateModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto"
+      className="protected-no-capture fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4 overflow-y-auto"
       role="dialog"
       aria-modal="true"
       aria-labelledby="gate-modal-title"
+      onContextMenu={(e) => {
+        if (!(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
+          e.preventDefault();
+        }
+      }}
     >
       <div className="bg-white border border-red-200 rounded-2xl shadow-2xl max-w-lg w-full max-h-[92dvh] overflow-y-auto p-6 my-auto space-y-5">
         <div className="flex items-start justify-between gap-4">
@@ -683,10 +632,10 @@ export function VerificationGateModal({
               </h2>
               <p className="text-xs text-neutral-600">
                 {showVerificationStep
-                  ? `Email verified (${initialUser?.email}). Your picture is captured automatically—fill in your info below to continue to the waiting room.`
+                  ? `Email verified (${maskEmail(initialUser?.email)}). Your picture is captured automatically—fill in your info below to continue to the waiting room.`
                   : isAdminSignInMode
-                    ? 'Sign in with your administrator email to go straight to the Admin Dashboard.'
-                    : 'Sign in with an email verification code or password, then complete camera verification.'}
+                    ? 'Sign in with your 8-digit administrator email verification code to open the Admin Dashboard.'
+                    : 'Sign in with an 8-digit email verification code, then complete camera verification.'}
               </p>
             </div>
           </div>
@@ -731,227 +680,94 @@ export function VerificationGateModal({
 
         {!showVerificationStep ? (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-neutral-100" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={signInMethod === 'code'}
-                onClick={() => {
-                  setSignInMethod('code');
-                  setSubmitError(null);
-                  setStatusNotice(null);
-                }}
-                className={`flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                  signInMethod === 'code'
-                    ? 'bg-white text-neutral-900 shadow-xs'
-                    : 'text-neutral-600 hover:text-neutral-900'
-                }`}
-              >
-                <Mail className="w-3.5 h-3.5" />
-                Email Code
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={signInMethod === 'password'}
-                onClick={() => {
-                  setSignInMethod('password');
-                  setSubmitError(null);
-                  setStatusNotice(null);
-                }}
-                className={`flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                  signInMethod === 'password'
-                    ? 'bg-white text-neutral-900 shadow-xs'
-                    : 'text-neutral-600 hover:text-neutral-900'
-                }`}
-              >
-                <KeyRound className="w-3.5 h-3.5" />
-                Password
-              </button>
-            </div>
+            {!codeSentTo ? (
+              <form onSubmit={handleSendOtpCode} className="space-y-4">
+                <div>
+                  <label htmlFor="otp-email" className="block text-xs font-medium text-neutral-700 mb-1">
+                    {isAdminSignInMode ? 'Admin Email Address' : 'Email Address'}
+                  </label>
+                  <input
+                    id="otp-email"
+                    type="email"
+                    autoComplete="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    required
+                    placeholder={isAdminSignInMode ? 'admin@example.com' : 'you@example.com'}
+                    className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                  />
+                </div>
 
-            {signInMethod === 'code' ? (
-              !codeSentTo ? (
-                <form onSubmit={handleSendOtpCode} className="space-y-4">
-                  <div>
-                    <label htmlFor="otp-email" className="block text-xs font-medium text-neutral-700 mb-1">
-                      {isAdminSignInMode ? 'Admin Email Address' : 'Email Address'}
-                    </label>
-                    <input
-                      id="otp-email"
-                      type="email"
-                      autoComplete="email"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      required
-                      placeholder={isAdminSignInMode ? 'admin@example.com' : 'you@example.com'}
-                      className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
-                    />
-                  </div>
+                {submitError && (
+                  <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+                    {submitError}
+                  </p>
+                )}
 
-                  {submitError && (
-                    <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
-                      {submitError}
-                    </p>
+                <button
+                  type="submit"
+                  disabled={!isSupabaseConfigured || !EMAIL_PATTERN.test(email.trim()) || isSubmitting || resendCooldown > 0}
+                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                >
+                  {isSubmitting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Mail className="w-4 h-4" />
                   )}
-
-                  <button
-                    type="submit"
-                    disabled={!isSupabaseConfigured || !EMAIL_PATTERN.test(email.trim()) || isSubmitting || resendCooldown > 0}
-                    className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                  >
-                    {isSubmitting ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Mail className="w-4 h-4" />
-                    )}
-                    {resendCooldown > 0
-                      ? `Wait ${resendCooldown}s Before Requesting`
-                      : 'Send Verification Code'}
-                  </button>
-                </form>
-              ) : (
-                <form onSubmit={handleVerifyOtpCode} className="space-y-4">
-                  <div
-                    role="status"
-                    className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-900 space-y-1"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="font-semibold flex items-center gap-1.5">
-                        <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700" />
-                        Code sent to {codeSentTo}
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCodeSentTo(null);
-                          setOtpCode('');
-                          setSubmitError(null);
-                          setStatusNotice(null);
-                        }}
-                        disabled={isSubmitting}
-                        className="text-xs font-medium text-emerald-800 hover:underline cursor-pointer shrink-0"
-                      >
-                        Change email
-                      </button>
-                    </div>
-                    <p className="text-[11px] text-emerald-800">
-                      Enter the verification code from your email below. If your email only shows a link, set your Supabase Auth Magic Link template to display{' '}
-                      <code className="font-mono">{'{{ .Token }}'}</code>.
-                    </p>
-                  </div>
-
-                  <div>
-                    <label htmlFor="otp-code" className="block text-xs font-medium text-neutral-700 mb-1">
-                      Verification Code
-                    </label>
-                    <input
-                      id="otp-code"
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      autoFocus
-                      value={otpCode}
-                      onChange={(e) => setOtpCode(e.target.value.replace(/\s+/g, ''))}
-                      minLength={6}
-                      maxLength={12}
-                      required
-                      placeholder="Enter 6-digit code"
-                      className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-center tracking-[0.25em] font-mono text-base text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
-                    />
-                  </div>
-
-                  {statusNotice && (
-                    <p role="status" className="text-xs text-emerald-700 font-medium bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
-                      {statusNotice}
-                    </p>
-                  )}
-
-                  {submitError && (
-                    <p role="alert" className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3 py-2">
-                      {submitError}
-                    </p>
-                  )}
-
-                  <div className="space-y-2">
-                    <button
-                      type="submit"
-                      disabled={!isSupabaseConfigured || otpCode.trim().length < 6 || isSubmitting}
-                      className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                    >
-                      {isSubmitting ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <CheckCircle2 className="w-4 h-4" />
-                      )}
-                      Verify Code & Sign In
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => void sendVerificationCode(codeSentTo, true)}
-                      disabled={!isSupabaseConfigured || isSubmitting || resendCooldown > 0}
-                      className="w-full py-2 rounded-xl border border-neutral-200 text-xs font-medium text-neutral-700 hover:bg-neutral-50 disabled:opacity-40 transition-colors cursor-pointer"
-                    >
-                      {resendCooldown > 0
-                        ? `Resend Verification Code (${resendCooldown}s)`
-                        : 'Resend Verification Code'}
-                    </button>
-                  </div>
-                </form>
-              )
+                  {resendCooldown > 0
+                    ? `Wait ${resendCooldown}s Before Requesting`
+                    : 'Send 8-Digit Code'}
+                </button>
+              </form>
             ) : (
-              <form onSubmit={handlePasswordAuth} className="space-y-4">
-                {!isAdminSignInMode && (
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-neutral-700">
-                      {passwordMode === 'signin' ? 'Sign in to your account' : 'Create a new account'}
-                    </span>
+              <form onSubmit={handleVerifyOtpCode} className="space-y-4">
+                <div
+                  role="status"
+                  className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-900 space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-semibold flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700" />
+                      8-digit code sent to {maskEmail(codeSentTo)}
+                    </p>
                     <button
                       type="button"
                       onClick={() => {
-                        setPasswordMode((m) => (m === 'signin' ? 'signup' : 'signin'));
+                        setCodeSentTo(null);
+                        setOtpCode('');
                         setSubmitError(null);
                         setStatusNotice(null);
                       }}
-                      className="font-medium text-red-600 hover:underline cursor-pointer"
+                      disabled={isSubmitting}
+                      className="text-xs font-medium text-emerald-800 hover:underline cursor-pointer shrink-0"
                     >
-                      {passwordMode === 'signin' ? 'Need an account? Sign up' : 'Already have an account? Sign in'}
+                      Change email
                     </button>
                   </div>
-                )}
+                  <p className="text-[11px] text-emerald-800">
+                    Enter the 8-digit verification code from your email below.
+                  </p>
+                </div>
 
-                <div className="space-y-3">
-                  <div>
-                    <label htmlFor="pw-email" className="block text-xs font-medium text-neutral-700 mb-1">
-                      {isAdminSignInMode ? 'Admin Email Address' : 'Email Address'}
-                    </label>
-                    <input
-                      id="pw-email"
-                      type="email"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      required
-                      placeholder={isAdminSignInMode ? 'admin@example.com' : 'you@example.com'}
-                      className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label htmlFor="pw-password" className="block text-xs font-medium text-neutral-700 mb-1">
-                      Password
-                    </label>
-                    <input
-                      id="pw-password"
-                      type="password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      required
-                      minLength={6}
-                      placeholder="Minimum 6 characters"
-                      className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
-                    />
-                  </div>
+                <div>
+                  <label htmlFor="otp-code" className="block text-xs font-medium text-neutral-700 mb-1">
+                    8-Digit Verification Code
+                  </label>
+                  <input
+                    id="otp-code"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    autoFocus
+                    value={otpCode}
+                    onChange={(e) => setOtpCode(sanitizeOtpInput(e.target.value))}
+                    pattern="\d{8}"
+                    minLength={OTP_CODE_LENGTH}
+                    maxLength={OTP_CODE_LENGTH}
+                    required
+                    placeholder="Enter 8-digit code"
+                    className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-center tracking-[0.25em] font-mono text-base text-neutral-900 focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                  />
                 </div>
 
                 {statusNotice && (
@@ -966,18 +782,31 @@ export function VerificationGateModal({
                   </p>
                 )}
 
-                <button
-                  type="submit"
-                  disabled={!isSupabaseConfigured || !EMAIL_PATTERN.test(email.trim()) || password.length < 6 || isSubmitting}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-                >
-                  {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                  {isAdminSignInMode
-                    ? 'Sign In as Admin'
-                    : passwordMode === 'signup'
-                      ? 'Create Account'
-                      : 'Sign In'}
-                </button>
+                <div className="space-y-2">
+                  <button
+                    type="submit"
+                    disabled={!isSupabaseConfigured || !isValidOtpCode(otpCode) || isSubmitting}
+                    className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-neutral-900 text-white text-sm font-medium hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    {isSubmitting ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4" />
+                    )}
+                    Verify 8-Digit Code & Sign In
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void sendVerificationCode(codeSentTo, true)}
+                    disabled={!isSupabaseConfigured || isSubmitting || resendCooldown > 0}
+                    className="w-full py-2 rounded-xl border border-neutral-200 text-xs font-medium text-neutral-700 hover:bg-neutral-50 disabled:opacity-40 transition-colors cursor-pointer"
+                  >
+                    {resendCooldown > 0
+                      ? `Resend 8-Digit Code (${resendCooldown}s)`
+                      : 'Resend 8-Digit Code'}
+                  </button>
+                </div>
               </form>
             )}
 
@@ -1081,6 +910,8 @@ export function VerificationGateModal({
                       autoPlay
                       muted
                       playsInline
+                      disablePictureInPicture
+                      onContextMenu={(e) => e.preventDefault()}
                       className="w-full h-full object-cover"
                     />
                     {isRecording && (
@@ -1097,7 +928,9 @@ export function VerificationGateModal({
                         <img
                           src={photoPreviewUrl}
                           alt="Automatically captured verification snapshot"
-                          className="w-12 h-9 rounded-lg object-cover border border-emerald-200 bg-neutral-900"
+                          draggable={false}
+                          onContextMenu={(e) => e.preventDefault()}
+                          className="w-12 h-9 rounded-lg object-cover border border-emerald-200 bg-neutral-900 select-none"
                         />
                         <div className="text-xs">
                           <p className="font-medium text-emerald-900">Picture captured automatically</p>

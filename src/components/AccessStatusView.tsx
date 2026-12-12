@@ -8,7 +8,9 @@ import {
   type AccessRequestDoc,
 } from '../services/accessService';
 import { AuthMedia } from './AuthMedia';
+import { ContentPrivacyShield } from './ContentPrivacyShield';
 import { VerificationGateModal } from './VerificationGateModal';
+import { maskEmail } from '../utils/privacy';
 
 const BasicsCommunitiesQuiz = lazy(() =>
   import('./BasicsCommunitiesQuiz').then((m) => ({ default: m.BasicsCommunitiesQuiz })),
@@ -80,7 +82,11 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
           void refreshStatus();
         },
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          void supabase?.removeChannel(channel);
+        }
+      });
 
     return () => {
       void supabase?.removeChannel(channel);
@@ -116,41 +122,44 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
   }
 
   if (blockedState.blocked || requestDoc?.status === 'blocked') {
+    const maskedUserEmail = maskEmail(user.email);
     return (
-      <main className="min-h-dvh w-full bg-neutral-50 flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-white border border-red-200 rounded-2xl p-6 space-y-5">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-red-50 border border-red-200 flex items-center justify-center text-red-700 shrink-0">
-              <Ban className="w-5 h-5" />
+      <ContentPrivacyShield maskedIdentity={maskedUserEmail}>
+        <main className="min-h-dvh w-full bg-neutral-50 flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-white border border-red-200 rounded-2xl p-6 space-y-5">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-red-50 border border-red-200 flex items-center justify-center text-red-700 shrink-0">
+                <Ban className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h1 className="text-lg font-semibold text-neutral-900">Account Blocked</h1>
+                <p className="text-xs text-neutral-600">
+                  Your access has been restricted by an administrator. You cannot enter the waiting room or quiz until unblocked.
+                </p>
+              </div>
             </div>
-            <div className="space-y-1">
-              <h1 className="text-lg font-semibold text-neutral-900">Account Blocked</h1>
-              <p className="text-xs text-neutral-600">
-                Your access has been restricted by an administrator. You cannot enter the waiting room or quiz until unblocked.
-              </p>
+
+            {blockedState.reason && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
+                <span className="font-semibold block mb-0.5">Administrator Notice</span>
+                <span>{blockedState.reason}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-3 pt-2 border-t border-neutral-100">
+              <span className="text-xs text-neutral-500 truncate font-mono">{maskedUserEmail}</span>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-neutral-300 text-neutral-800 text-xs font-medium hover:bg-neutral-50 transition-colors cursor-pointer shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign Out
+              </button>
             </div>
           </div>
-
-          {blockedState.reason && (
-            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
-              <span className="font-semibold block mb-0.5">Administrator Notice</span>
-              <span>{blockedState.reason}</span>
-            </div>
-          )}
-
-          <div className="flex items-center justify-between gap-3 pt-2 border-t border-neutral-100">
-            <span className="text-xs text-neutral-500 truncate">{user.email}</span>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-neutral-300 text-neutral-800 text-xs font-medium hover:bg-neutral-50 transition-colors cursor-pointer shrink-0"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              Sign Out
-            </button>
-          </div>
-        </div>
-      </main>
+        </main>
+      </ContentPrivacyShield>
     );
   }
 
@@ -186,17 +195,19 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
 
   if (!requestDoc || showResubmitModal) {
     return (
-      <main className="min-h-dvh w-full bg-red-50/40 flex items-center justify-center p-6">
-        <VerificationGateModal
-          initialUser={{ uid: user.id, email: user.email || '' }}
-          onClose={() => setShowResubmitModal(false)}
-          onSignOut={() => void handleSignOut()}
-          onSubmitted={() => {
-            setShowResubmitModal(false);
-            void refreshStatus();
-          }}
-        />
-      </main>
+      <ContentPrivacyShield maskedIdentity={maskEmail(user.email)} blurOnFocusLoss={false}>
+        <main className="min-h-dvh w-full bg-red-50/40 flex items-center justify-center p-6">
+          <VerificationGateModal
+            initialUser={{ uid: user.id, email: user.email || '' }}
+            onClose={() => setShowResubmitModal(false)}
+            onSignOut={() => void handleSignOut()}
+            onSubmitted={() => {
+              setShowResubmitModal(false);
+              void refreshStatus();
+            }}
+          />
+        </main>
+      </ContentPrivacyShield>
     );
   }
 
@@ -226,10 +237,12 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
   }
 
   const isRejected = requestDoc.status === 'rejected';
+  const maskedUserEmail = maskEmail(user.email);
 
   return (
-    <main className="min-h-dvh w-full bg-neutral-50 flex items-center justify-center p-6">
-      <div className="max-w-lg w-full bg-white border border-neutral-200 rounded-2xl p-6 space-y-5">
+    <ContentPrivacyShield maskedIdentity={maskedUserEmail}>
+      <main className="min-h-dvh w-full bg-neutral-50 flex items-center justify-center p-6">
+        <div className="max-w-lg w-full bg-white border border-neutral-200 rounded-2xl p-6 space-y-5">
         {loadError && (
           <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
             {loadError}
@@ -276,7 +289,12 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
           </div>
           <div>
             <span className="text-xs font-medium text-neutral-500 block">Info</span>
-            <p className="text-neutral-700 text-xs whitespace-pre-wrap">{requestDoc.info}</p>
+            <span
+              data-testid="masked-waiting-info"
+              className="text-neutral-500 text-xs font-medium select-none"
+            >
+              Details submitted securely (visible to administrator only)
+            </span>
           </div>
         </div>
 
@@ -324,7 +342,8 @@ export function AccessStatusView({ user, onResetToBook }: AccessStatusViewProps)
             Sign Out
           </button>
         </div>
-      </div>
-    </main>
+        </div>
+      </main>
+    </ContentPrivacyShield>
   );
 }

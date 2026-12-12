@@ -1,3 +1,4 @@
+import { isTrustedOriginHeader } from '../../../../src/utils/security.ts';
 import {
   authenticateRequest,
   FILENAME_PATTERN,
@@ -14,6 +15,11 @@ import {
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<void> {
   if (req.method !== 'DELETE') {
     sendJson(res, 405, { error: 'Method not allowed' });
+    return;
+  }
+
+  if (!isTrustedOriginHeader(req.headers.origin, req.headers.host)) {
+    sendJson(res, 403, { error: 'Untrusted request origin' });
     return;
   }
 

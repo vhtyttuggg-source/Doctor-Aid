@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
   BookOpen,
   Clock,
   Download,
+  Eye,
+  EyeOff,
   FileUp,
   Layers,
   Loader2,
@@ -18,12 +20,18 @@ import {
 import type { QuizPaperGroup, QuizQuestion } from '../../data/basicsCommunitiesQuiz';
 import type { AdminMediaItem } from '../../services/accessService';
 import {
+  ALL_PAPER_SLOT_KEYS,
+  DEFAULT_ACTIVE_PAPER_SLOTS,
   DEFAULT_QUIZ_CONFIG,
   formatSecondsMMSS,
+  getEffectiveActivePaperSlots,
   getEffectivePaperTimer,
   parseCombinedMultiPaperImportText,
   parsePaperQuizImportText,
+  summarizeActivePapers,
   validateAndNormalizeQuizConfig,
+  type ActivePaperSlotSettings,
+  type PaperSlotKey,
   type PaperTimerSettings,
   type QuizCategoryStrategy,
   type QuizConfig,
@@ -40,9 +48,9 @@ interface QuizTimerManagerProps {
 type PaperTab = 'all' | QuizPaperGroup;
 type CategoryFilterTab = 'all' | 'basics' | 'communities';
 type UploadMergeMode = 'replace' | 'append';
-type PaperSlotKey = `${'basics' | 'communities'}:${QuizPaperGroup}`;
 
 const QUESTIONS_PER_PAGE = 20;
+const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
 
 const UPLOAD_SECTIONS: Array<{
   category: 'basics' | 'communities';
@@ -181,6 +189,9 @@ export function QuizTimerManager({
 
   const [timerSoundUrl, setTimerSoundUrl] = useState<string | null>(quizConfig.timerSoundUrl);
   const [questions, setQuestions] = useState<QuizQuestion[]>(quizConfig.questions);
+  const [activePaperSlots, setActivePaperSlots] = useState<ActivePaperSlotSettings>(() =>
+    getEffectiveActivePaperSlots(quizConfig),
+  );
 
   const [activePaperTab, setActivePaperTab] = useState<PaperTab>('all');
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilterTab>('all');
@@ -204,8 +215,12 @@ export function QuizTimerManager({
   const [notice, setNotice] = useState<string | null>(null);
   const [warningNote, setWarningNote] = useState<string | null>(null);
   const [isDirty, setIsDirty] = useState(false);
+  const lastSyncedUpdatedAtRef = useRef(quizConfig.updatedAt);
 
   useEffect(() => {
+    if (isDirty) return;
+    if (quizConfig.updatedAt === lastSyncedUpdatedAtRef.current) return;
+    lastSyncedUpdatedAtRef.current = quizConfig.updatedAt;
     setTitle(quizConfig.title);
     setDescription(quizConfig.description);
     setPaper1Timer({ ...getEffectivePaperTimer(quizConfig, 'paper1'), timerEnabled: true });
@@ -213,13 +228,40 @@ export function QuizTimerManager({
     setClassicalTimer({ ...getEffectivePaperTimer(quizConfig, 'classical'), timerEnabled: true });
     setTimerSoundUrl(quizConfig.timerSoundUrl);
     setQuestions(quizConfig.questions);
+    setActivePaperSlots(getEffectiveActivePaperSlots(quizConfig));
     setIsDirty(false);
-  }, [quizConfig]);
+  }, [quizConfig, isDirty]);
 
   const markDirty = () => {
     setIsDirty(true);
     setNotice(null);
     setError(null);
+  };
+
+  const togglePaperActive = (paper: QuizPaperGroup) => {
+    markDirty();
+    setActivePaperSlots((prev) => {
+      const anyActive = prev[`basics:${paper}`] || prev[`communities:${paper}`];
+      const nextVal = !anyActive;
+      return {
+        ...prev,
+        [`basics:${paper}`]: nextVal,
+        [`communities:${paper}`]: nextVal,
+      };
+    });
+  };
+
+  const toggleSlotActive = (slotKey: PaperSlotKey) => {
+    markDirty();
+    setActivePaperSlots((prev) => ({
+      ...prev,
+      [slotKey]: !prev[slotKey],
+    }));
+  };
+
+  const enableAllPapers = () => {
+    markDirty();
+    setActivePaperSlots({ ...DEFAULT_ACTIVE_PAPER_SLOTS });
   };
 
   const paperCounts = useMemo(() => {
@@ -283,6 +325,11 @@ export function QuizTimerManager({
     setNotice(null);
     setWarningNote(null);
 
+    if (file.size > MAX_IMPORT_BYTES) {
+      setError('Uploaded question file exceeds the 10MB size limit.');
+      return;
+    }
+
     try {
       const text = await file.text();
       const slotKey: PaperSlotKey = `${targetCategory}:${targetPaper}`;
@@ -341,6 +388,11 @@ export function QuizTimerManager({
     setError(null);
     setNotice(null);
     setWarningNote(null);
+
+    if (file.size > MAX_IMPORT_BYTES) {
+      setError('Uploaded combined file exceeds the 10MB size limit.');
+      return;
+    }
 
     try {
       const text = await file.text();
@@ -470,6 +522,7 @@ export function QuizTimerManager({
     const enforcedPaper1: PaperTimerSettings = { ...paper1Timer, timerEnabled: true };
     const enforcedPaper2: PaperTimerSettings = { ...paper2Timer, timerEnabled: true };
     const enforcedClassical: PaperTimerSettings = { ...classicalTimer, timerEnabled: true };
+    const nextActivePapers = summarizeActivePapers(activePaperSlots);
 
     const candidate: Omit<QuizConfig, 'updatedAt'> = {
       title,
@@ -484,6 +537,8 @@ export function QuizTimerManager({
         basics: enforcedPaper1,
         communities: enforcedPaper2,
       },
+      activePapers: nextActivePapers,
+      activePaperSlots,
       timerSoundUrl,
       questions,
     };
@@ -502,13 +557,18 @@ export function QuizTimerManager({
         timerMode: validation.config.timerMode,
         timerSeconds: validation.config.timerSeconds,
         paperTimers: validation.config.paperTimers,
+        activePapers: validation.config.activePapers,
+        activePaperSlots: validation.config.activePaperSlots,
         timerSoundUrl: validation.config.timerSoundUrl,
         questions: validation.config.questions,
       });
       setIsDirty(false);
       setWarningNote(null);
+      const activeSlotCount = ALL_PAPER_SLOT_KEYS.filter(
+        (k) => validation.config?.activePaperSlots?.[k] !== false,
+      ).length;
       setNotice(
-        `Published ${questions.length} questions across Paper 1 (${paperCounts.paper1.total}), Paper 2 (${paperCounts.paper2.total}), and Classical (${paperCounts.classical.total}) with Basic (${totalBasicsCount}) & Community (${totalCommunitiesCount}) categories and forced paper timers.`,
+        `Published ${questions.length} questions across Paper 1 (${paperCounts.paper1.total}), Paper 2 (${paperCounts.paper2.total}), and Classical (${paperCounts.classical.total}) with ${activeSlotCount}/6 paper slots active for users.`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save quiz settings.');
@@ -532,6 +592,7 @@ export function QuizTimerManager({
     });
     setTimerSoundUrl(DEFAULT_QUIZ_CONFIG.timerSoundUrl);
     setQuestions(DEFAULT_QUIZ_CONFIG.questions);
+    setActivePaperSlots({ ...DEFAULT_ACTIVE_PAPER_SLOTS });
     setCurrentPage(1);
     setWarningNote(null);
     setNotice('Default Paper 1, Paper 2, and Classical questions loaded. Click "Publish Now" to save.');
@@ -860,6 +921,85 @@ export function QuizTimerManager({
         </div>
       </div>
 
+      <div className="bg-white border border-neutral-200 rounded-xl p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-neutral-900">
+              Active Papers for User Access
+            </h3>
+            <p className="text-xs text-neutral-500">
+              Choose which exam papers are open to learners. Inactive papers are hidden from user selection and blocked server-side until activated.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={enableAllPapers}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 bg-white text-xs font-medium text-neutral-700 hover:bg-neutral-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Eye className="w-3.5 h-3.5 text-emerald-700" />
+            Activate All Papers
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {(
+            [
+              { id: 'paper1' as const, label: 'Paper 1', sub: 'Basic & Community Paper 1' },
+              { id: 'paper2' as const, label: 'Paper 2', sub: 'Basic & Community Paper 2' },
+              { id: 'classical' as const, label: 'Paper 3 (Classical)', sub: 'Basic & Community Classical' },
+            ]
+          ).map((item) => {
+            const basicOn = activePaperSlots[`basics:${item.id}`];
+            const commOn = activePaperSlots[`communities:${item.id}`];
+            const anyOn = basicOn || commOn;
+            const statusText =
+              basicOn && commOn
+                ? 'Active for Users'
+                : anyOn
+                  ? basicOn
+                    ? 'Basic Only'
+                    : 'Community Only'
+                  : 'Hidden from Users';
+
+            return (
+              <div
+                key={item.id}
+                className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 transition-colors ${
+                  anyOn ? 'border-emerald-200 bg-emerald-50/40' : 'border-neutral-200 bg-neutral-50'
+                }`}
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-neutral-900">{item.label}</p>
+                  <p className="text-[11px] text-neutral-500 truncate">{item.sub}</p>
+                  <p
+                    className={`text-[11px] font-medium mt-1 ${
+                      anyOn ? 'text-emerald-700' : 'text-neutral-500'
+                    }`}
+                  >
+                    {statusText}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={anyOn}
+                  aria-label={`Toggle ${item.label} availability for users`}
+                  onClick={() => togglePaperActive(item.id)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    anyOn
+                      ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                      : 'bg-neutral-200 text-neutral-700 hover:bg-neutral-300'
+                  }`}
+                >
+                  {anyOn ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                  {anyOn ? 'Active' : 'Inactive'}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {renderForcedTimerCard(
           'Paper 1 Timer',
@@ -1027,11 +1167,37 @@ export function QuizTimerManager({
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between border border-neutral-200 rounded-lg bg-neutral-50 px-3 py-1.5 text-xs">
+                  <div className="flex items-center justify-between gap-2 border border-neutral-200 rounded-lg bg-neutral-50 px-3 py-1.5 text-xs">
                     <span className="text-neutral-600 font-medium">Loaded in {card.title}</span>
-                    <span className="font-mono tabular-nums font-semibold text-neutral-900">
-                      {countForSlot} Q
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono tabular-nums font-semibold text-neutral-900">
+                        {countForSlot} Q
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={activePaperSlots[slotKey]}
+                        aria-label={`Toggle ${card.title} access for learners`}
+                        onClick={() => toggleSlotActive(slotKey)}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium whitespace-nowrap cursor-pointer ${
+                          activePaperSlots[slotKey]
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                            : 'border-neutral-300 bg-white text-neutral-600 hover:bg-neutral-100'
+                        }`}
+                      >
+                        {activePaperSlots[slotKey] ? (
+                          <>
+                            <Eye className="w-3 h-3" />
+                            Active
+                          </>
+                        ) : (
+                          <>
+                            <EyeOff className="w-3 h-3" />
+                            Hidden
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
 
                   <div className="flex items-center gap-1 p-1 bg-neutral-100 rounded-lg">

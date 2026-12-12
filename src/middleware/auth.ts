@@ -48,7 +48,16 @@ export const requireAuth = async (
     return;
   }
 
-  const { data, error } = await client.auth.getUser(token);
+  let data: { user: import('@supabase/supabase-js').User | null } | null = null;
+  let error: { message?: string } | null = null;
+  try {
+    const resAuth = await client.auth.getUser(token);
+    data = resAuth.data;
+    error = resAuth.error;
+  } catch {
+    res.status(503).json({ error: 'Authentication service temporarily unavailable' });
+    return;
+  }
   if (error || !data?.user) {
     res.status(401).json({ error: 'Unauthorized: Invalid token' });
     return;
@@ -65,19 +74,80 @@ export const requireAuth = async (
     emailVerified &&
     (ADMIN_EMAILS as readonly string[]).includes(user.email.trim().toLowerCase());
   if (!isAdmin) {
-    const { data: adminRows } = await client
-      .from('admins')
-      .select('uid')
-      .eq('uid', user.id)
-      .limit(1);
-    isAdmin = Array.isArray(adminRows) && adminRows.length > 0;
+    try {
+      const { data: adminRows } = await client
+        .from('admins')
+        .select('uid')
+        .eq('uid', user.id)
+        .limit(1);
+      isAdmin = Array.isArray(adminRows) && adminRows.length > 0;
+    } catch {
+      isAdmin = false;
+    }
+  }
+
+  if (!isAdmin) {
+    let isBlocked = false;
+    try {
+      const { data: userRow, error: userErr } = await client
+        .from('users')
+        .select('is_blocked')
+        .eq('uid', user.id)
+        .maybeSingle();
+      if (!userErr && userRow && Boolean((userRow as { is_blocked?: boolean }).is_blocked)) {
+        isBlocked = true;
+      }
+    } catch {
+      // Ignore optional schema mismatch
+    }
+
+    if (!isBlocked) {
+      try {
+        const { data: reqRow, error: reqErr } = await client
+          .from('access_requests')
+          .select('status')
+          .eq('uid', user.id)
+          .maybeSingle();
+        if (!reqErr && reqRow && (reqRow as { status?: string }).status === 'blocked') {
+          isBlocked = true;
+        }
+      } catch {
+        // Ignore optional schema mismatch
+      }
+    }
+
+    if (isBlocked) {
+      res.status(403).json({ error: 'Account access is restricted by an administrator.' });
+      return;
+    }
   }
 
   req.user = {
     uid: user.id,
     email: user.email,
-    emailVerified: true,
+    emailVerified,
     isAdmin,
   };
   next();
 };
+
+export async function isCallerApprovedUser(
+  client: ReturnType<typeof createSupabaseServerClient>,
+  uid: string,
+): Promise<boolean> {
+  try {
+    const { data, error } = await client
+      .from('access_requests')
+      .select('status')
+      .eq('uid', uid)
+      .maybeSingle();
+
+    if (error || !data) {
+      return false;
+    }
+    return (data as { status?: string }).status === 'approved';
+  } catch {
+    return false;
+  }
+}
+

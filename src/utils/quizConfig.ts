@@ -13,6 +13,46 @@ export interface PaperTimerSettings {
   timerSeconds: number;
 }
 
+export type PaperSlotKey =
+  | 'basics:paper1'
+  | 'basics:paper2'
+  | 'basics:classical'
+  | 'communities:paper1'
+  | 'communities:paper2'
+  | 'communities:classical';
+
+export type ActivePaperSlotSettings = Record<PaperSlotKey, boolean>;
+
+export interface ActivePaperSettings {
+  paper1: boolean;
+  paper2: boolean;
+  classical: boolean;
+}
+
+export const ALL_PAPER_SLOT_KEYS: readonly PaperSlotKey[] = [
+  'basics:paper1',
+  'basics:paper2',
+  'basics:classical',
+  'communities:paper1',
+  'communities:paper2',
+  'communities:classical',
+];
+
+export const DEFAULT_ACTIVE_PAPERS: ActivePaperSettings = {
+  paper1: true,
+  paper2: true,
+  classical: true,
+};
+
+export const DEFAULT_ACTIVE_PAPER_SLOTS: ActivePaperSlotSettings = {
+  'basics:paper1': true,
+  'basics:paper2': true,
+  'basics:classical': true,
+  'communities:paper1': true,
+  'communities:paper2': true,
+  'communities:classical': true,
+};
+
 export interface QuizConfig {
   title: string;
   description: string;
@@ -26,6 +66,8 @@ export interface QuizConfig {
     basics?: PaperTimerSettings;
     communities?: PaperTimerSettings;
   };
+  activePapers?: ActivePaperSettings;
+  activePaperSlots?: ActivePaperSlotSettings;
   timerSoundUrl: string | null;
   questions: QuizQuestion[];
   updatedAt: string;
@@ -68,10 +110,86 @@ export const DEFAULT_QUIZ_CONFIG: QuizConfig = {
       timerSeconds: 300,
     },
   },
+  activePapers: { ...DEFAULT_ACTIVE_PAPERS },
+  activePaperSlots: { ...DEFAULT_ACTIVE_PAPER_SLOTS },
   timerSoundUrl: null,
   questions: BASICS_COMMUNITIES_QUESTIONS,
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
+
+export function resolveQuestionPaperGroup(question: QuizQuestion): QuizPaperGroup {
+  if (question.paper === 'paper1' || question.paper === 'paper2' || question.paper === 'classical') {
+    return question.paper;
+  }
+  return question.category.toLowerCase() === 'communities' ? 'paper2' : 'paper1';
+}
+
+export function getPaperSlotKey(category: string, paper: QuizPaperGroup): PaperSlotKey {
+  const cat = category.trim().toLowerCase() === 'communities' ? 'communities' : 'basics';
+  return `${cat}:${paper}`;
+}
+
+export function getEffectiveActivePaperSlots(
+  config: Pick<QuizConfig, 'activePapers' | 'activePaperSlots'>,
+): ActivePaperSlotSettings {
+  const result: ActivePaperSlotSettings = { ...DEFAULT_ACTIVE_PAPER_SLOTS };
+
+  if (config.activePapers) {
+    if (typeof config.activePapers.paper1 === 'boolean') {
+      result['basics:paper1'] = config.activePapers.paper1;
+      result['communities:paper1'] = config.activePapers.paper1;
+    }
+    if (typeof config.activePapers.paper2 === 'boolean') {
+      result['basics:paper2'] = config.activePapers.paper2;
+      result['communities:paper2'] = config.activePapers.paper2;
+    }
+    if (typeof config.activePapers.classical === 'boolean') {
+      result['basics:classical'] = config.activePapers.classical;
+      result['communities:classical'] = config.activePapers.classical;
+    }
+  }
+
+  if (config.activePaperSlots) {
+    for (const key of ALL_PAPER_SLOT_KEYS) {
+      if (typeof config.activePaperSlots[key] === 'boolean') {
+        result[key] = config.activePaperSlots[key];
+      }
+    }
+  }
+
+  return result;
+}
+
+export function summarizeActivePapers(slots: ActivePaperSlotSettings): ActivePaperSettings {
+  return {
+    paper1: slots['basics:paper1'] || slots['communities:paper1'],
+    paper2: slots['basics:paper2'] || slots['communities:paper2'],
+    classical: slots['basics:classical'] || slots['communities:classical'],
+  };
+}
+
+export function isPaperSlotActive(
+  config: Pick<QuizConfig, 'activePapers' | 'activePaperSlots'>,
+  category: string,
+  paper: QuizPaperGroup,
+): boolean {
+  const slots = getEffectiveActivePaperSlots(config);
+  return slots[getPaperSlotKey(category, paper)];
+}
+
+export function filterQuizConfigForActivePapers(config: QuizConfig): QuizConfig {
+  const slots = getEffectiveActivePaperSlots(config);
+  const activePapers = summarizeActivePapers(slots);
+  return {
+    ...config,
+    activePapers,
+    activePaperSlots: slots,
+    questions: config.questions.filter((q) => {
+      const paper = resolveQuestionPaperGroup(q);
+      return slots[getPaperSlotKey(q.category, paper)];
+    }),
+  };
+}
 
 export function normalizeQuizPaperGroup(rawPaper: unknown): QuizPaperGroup | null {
   if (typeof rawPaper === 'number') {
@@ -504,6 +622,57 @@ export function validateAndNormalizeQuizConfig(input: unknown): {
     };
   }
 
+  let normalizedActivePapersInput: ActivePaperSettings | undefined;
+  if (raw.activePapers !== undefined && raw.activePapers !== null) {
+    if (typeof raw.activePapers !== 'object' || Array.isArray(raw.activePapers)) {
+      return { valid: false, error: 'Active papers settings must be an object.' };
+    }
+    const ap = raw.activePapers as Record<string, unknown>;
+    normalizedActivePapersInput = {
+      paper1: ap.paper1 === undefined ? true : Boolean(ap.paper1),
+      paper2: ap.paper2 === undefined ? true : Boolean(ap.paper2),
+      classical: ap.classical === undefined ? true : Boolean(ap.classical),
+    };
+  }
+
+  let normalizedActiveSlotsInput: ActivePaperSlotSettings | undefined;
+  if (raw.activePaperSlots !== undefined && raw.activePaperSlots !== null) {
+    if (typeof raw.activePaperSlots !== 'object' || Array.isArray(raw.activePaperSlots)) {
+      return { valid: false, error: 'Active paper slot settings must be an object.' };
+    }
+    const rawSlots = raw.activePaperSlots as Record<string, unknown>;
+    const slotObj: ActivePaperSlotSettings = { ...DEFAULT_ACTIVE_PAPER_SLOTS };
+    for (const key of ALL_PAPER_SLOT_KEYS) {
+      if (rawSlots[key] !== undefined) {
+        slotObj[key] = Boolean(rawSlots[key]);
+      } else if (normalizedActivePapersInput) {
+        const paperPart = key.split(':')[1] as QuizPaperGroup;
+        slotObj[key] = normalizedActivePapersInput[paperPart];
+      }
+    }
+    normalizedActiveSlotsInput = slotObj;
+  }
+
+  const activePaperSlots = getEffectiveActivePaperSlots({
+    activePapers: normalizedActivePapersInput,
+    activePaperSlots: normalizedActiveSlotsInput,
+  });
+  if (normalizedActivePapersInput) {
+    if (!normalizedActivePapersInput.paper1) {
+      activePaperSlots['basics:paper1'] = false;
+      activePaperSlots['communities:paper1'] = false;
+    }
+    if (!normalizedActivePapersInput.paper2) {
+      activePaperSlots['basics:paper2'] = false;
+      activePaperSlots['communities:paper2'] = false;
+    }
+    if (!normalizedActivePapersInput.classical) {
+      activePaperSlots['basics:classical'] = false;
+      activePaperSlots['communities:classical'] = false;
+    }
+  }
+  const activePapers = summarizeActivePapers(activePaperSlots);
+
   const timerSoundUrlRaw =
     typeof raw.timerSoundUrl === 'string' && raw.timerSoundUrl.trim()
       ? raw.timerSoundUrl.trim()
@@ -623,6 +792,8 @@ export function validateAndNormalizeQuizConfig(input: unknown): {
       timerMode,
       timerSeconds: defaultTimer.timerSeconds,
       paperTimers,
+      activePapers,
+      activePaperSlots,
       timerSoundUrl: timerSoundUrlRaw,
       questions: normalizedQuestions,
       updatedAt: new Date().toISOString(),

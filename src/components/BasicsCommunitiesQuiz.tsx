@@ -35,6 +35,7 @@ import {
   computeDeadlineMs,
   computeRemainingSecondsFromDeadline,
   DEFAULT_QUIZ_CONFIG,
+  filterQuizConfigForActivePapers,
   formatSecondsMMSS,
   getEffectivePaperTimer,
   type QuizConfig,
@@ -54,6 +55,8 @@ import {
   getSelectableQuizTracks,
   isAnswerCorrect,
 } from '../utils/quizEngine';
+import { maskEmail, maskPersonName } from '../utils/privacy';
+import { ContentPrivacyShield } from './ContentPrivacyShield';
 
 interface BasicsCommunitiesQuizProps {
   uid: string;
@@ -245,9 +248,14 @@ export function BasicsCommunitiesQuiz({
   const processingCommandsRef = useRef<Set<string>>(new Set());
   const attemptRestoredRef = useRef(false);
 
+  const activeQuizConfig = useMemo(
+    () => filterQuizConfigForActivePapers(quizConfig),
+    [quizConfig],
+  );
+
   const tracks = useMemo(
-    () => getSelectableQuizTracks(quizConfig.questions),
-    [quizConfig.questions],
+    () => getSelectableQuizTracks(activeQuizConfig.questions),
+    [activeQuizConfig.questions],
   );
 
   const selectedTrack = useMemo(
@@ -256,9 +264,15 @@ export function BasicsCommunitiesQuiz({
   );
 
   const availablePapers = useMemo(
-    () => (topic ? getPapersForTopic(quizConfig.questions, topic) : []),
-    [quizConfig.questions, topic],
+    () => (topic ? getPapersForTopic(activeQuizConfig.questions, topic) : []),
+    [activeQuizConfig.questions, topic],
   );
+
+  useEffect(() => {
+    if (!hasStarted && topic && availablePapers.length === 0) {
+      setTopic(null);
+    }
+  }, [hasStarted, topic, availablePapers.length]);
 
   useEffect(() => {
     if (availablePapers.length === 0) return;
@@ -275,13 +289,13 @@ export function BasicsCommunitiesQuiz({
   }, [availablePapers, selectedPaper]);
 
   const effectiveTimer = useMemo(
-    () => getEffectivePaperTimer(quizConfig, effectivePaper, topic ?? 'basics'),
-    [quizConfig, effectivePaper, topic],
+    () => getEffectivePaperTimer(activeQuizConfig, effectivePaper, topic ?? 'basics'),
+    [activeQuizConfig, effectivePaper, topic],
   );
 
   const questions = useMemo(
-    () => (topic ? getQuestionsForTopicAndPaper(quizConfig.questions, topic, effectivePaper) : []),
-    [quizConfig.questions, topic, effectivePaper],
+    () => (topic ? getQuestionsForTopicAndPaper(activeQuizConfig.questions, topic, effectivePaper) : []),
+    [activeQuizConfig.questions, topic, effectivePaper],
   );
 
   const currentQuestion = questions[currentIndex];
@@ -861,9 +875,22 @@ export function BasicsCommunitiesQuiz({
     effectiveTimer.timerEnabled,
   ]);
 
-  // Stable presence heartbeat, block enforcement, and remote camera command polling + Realtime
+  // Stable presence heartbeat, active paper config refresh, block enforcement, and remote camera commands
+  const lastQuizConfigRefreshRef = useRef<number>(0);
   useEffect(() => {
     let active = true;
+
+    const refreshActiveQuizConfig = () => {
+      void fetchQuizConfig()
+        .then((nextConfig) => {
+          if (active) {
+            setQuizConfig(nextConfig);
+          }
+        })
+        .catch(() => {
+          // Non-fatal config refresh error
+        });
+    };
 
     const syncSessionAndCommands = async () => {
       try {
@@ -873,6 +900,12 @@ export function BasicsCommunitiesQuiz({
           stopCameraStream();
           onBlocked(blockStatus.reason);
           return;
+        }
+
+        const nowMs = Date.now();
+        if (nowMs - lastQuizConfigRefreshRef.current >= 12_000) {
+          lastQuizConfigRefreshRef.current = nowMs;
+          refreshActiveQuizConfig();
         }
 
         const snap = sessionTelemetryRef.current;
@@ -951,6 +984,18 @@ export function BasicsCommunitiesQuiz({
         .on(
           'postgres_changes',
           {
+            event: '*',
+            schema: 'public',
+            table: 'quiz_configs',
+            filter: 'id=eq.active',
+          },
+          () => {
+            refreshActiveQuizConfig();
+          },
+        )
+        .on(
+          'postgres_changes',
+          {
             event: 'UPDATE',
             schema: 'public',
             table: 'users',
@@ -965,7 +1010,13 @@ export function BasicsCommunitiesQuiz({
             });
           },
         )
-        .subscribe();
+        .subscribe((status) => {
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            if (channel && supabase) {
+              void supabase.removeChannel(channel);
+            }
+          }
+        });
     }
 
     return () => {
@@ -1153,20 +1204,24 @@ export function BasicsCommunitiesQuiz({
       ? questions.filter((q) => !isAnswerCorrect(q, answers[q.id]))
       : questions;
 
-  return (
-    <div className="min-h-dvh w-full bg-neutral-50 text-neutral-900 flex flex-col">
-      <header className="bg-white border-b border-neutral-200 px-6 py-3.5 flex items-center justify-between gap-8">
-        <span className="text-base font-bold tracking-tight text-neutral-900 whitespace-nowrap shrink-0">
-          {quizConfig.title}
-        </span>
+  const maskedUserName = maskPersonName(userName);
+  const maskedUserEmail = maskEmail(userEmail);
 
-        <div className="hidden md:flex items-center gap-4 text-xs text-neutral-600">
-          <span>{userName}</span>
-          <span aria-hidden="true">·</span>
-          <span>{userEmail}</span>
-          <span aria-hidden="true">·</span>
-          <span className="text-emerald-700 font-medium">Approved</span>
-        </div>
+  return (
+    <ContentPrivacyShield maskedIdentity={maskedUserEmail}>
+      <div className="min-h-dvh w-full bg-neutral-50 text-neutral-900 flex flex-col">
+        <header className="bg-white border-b border-neutral-200 px-6 py-3.5 flex items-center justify-between gap-8">
+          <span className="text-base font-bold tracking-tight text-neutral-900 whitespace-nowrap shrink-0">
+            {quizConfig.title}
+          </span>
+
+          <div className="hidden md:flex items-center gap-4 text-xs text-neutral-600">
+            <span data-testid="masked-quiz-name">{maskedUserName}</span>
+            <span aria-hidden="true">·</span>
+            <span data-testid="masked-quiz-email" className="font-mono">{maskedUserEmail}</span>
+            <span aria-hidden="true">·</span>
+            <span className="text-emerald-700 font-medium">Approved</span>
+          </div>
 
         <button
           type="button"
@@ -1214,81 +1269,93 @@ export function BasicsCommunitiesQuiz({
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  {tracks.map((track) => {
-                    const isCommunity = track.id === 'communities';
-                    const TrackIcon = isCommunity
-                      ? Users
-                      : track.id === 'basics'
-                        ? BookOpen
-                        : FileText;
-                    const trackPapers = getPapersForTopic(quizConfig.questions, track.id);
-                    return (
-                      <button
-                        key={track.id}
-                        type="button"
-                        onClick={() => {
-                          setTopic(track.id);
-                          if (trackPapers[0]) {
-                            setSelectedPaper(trackPapers[0].id);
-                          }
-                        }}
-                        className={`group text-left rounded-xl border overflow-hidden bg-white transition-colors flex flex-col justify-between cursor-pointer ${
-                          isCommunity
-                            ? 'border-emerald-300 hover:border-emerald-700'
-                            : 'border-slate-300 hover:border-slate-900'
-                        }`}
-                      >
-                        <div
-                          className={`px-5 py-2.5 border-b flex items-center justify-between text-xs font-semibold ${
+                {tracks.length === 0 ? (
+                  <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-6 text-center space-y-2">
+                    <ShieldAlert className="w-6 h-6 text-amber-700 mx-auto" />
+                    <h2 className="text-sm font-semibold text-neutral-900">
+                      No Quiz Papers Currently Active
+                    </h2>
+                    <p className="text-xs text-neutral-600 max-w-md mx-auto">
+                      Your administrator has paused all exam papers for now. Active papers will appear here automatically once enabled.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {tracks.map((track) => {
+                      const isCommunity = track.id === 'communities';
+                      const TrackIcon = isCommunity
+                        ? Users
+                        : track.id === 'basics'
+                          ? BookOpen
+                          : FileText;
+                      const trackPapers = getPapersForTopic(activeQuizConfig.questions, track.id);
+                      return (
+                        <button
+                          key={track.id}
+                          type="button"
+                          onClick={() => {
+                            setTopic(track.id);
+                            if (trackPapers[0]) {
+                              setSelectedPaper(trackPapers[0].id);
+                            }
+                          }}
+                          className={`group text-left rounded-xl border overflow-hidden bg-white transition-colors flex flex-col justify-between cursor-pointer ${
                             isCommunity
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                              : 'bg-slate-50 border-slate-200 text-slate-900'
+                              ? 'border-emerald-300 hover:border-emerald-700'
+                              : 'border-slate-300 hover:border-slate-900'
                           }`}
                         >
-                          <span>{trackPapers.length} Papers</span>
-                          <span className="font-mono tabular-nums font-medium">
-                            {track.questionCount} Questions
-                          </span>
-                        </div>
-
-                        <div className="p-5 flex-1 flex flex-col justify-between gap-4">
-                          <div className="space-y-2.5">
-                            <div
-                              className={`w-10 h-10 rounded-lg border flex items-center justify-center ${
-                                isCommunity
-                                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                                  : 'border-slate-200 bg-slate-50 text-slate-800'
-                              }`}
-                            >
-                              <TrackIcon className="w-5 h-5" />
-                            </div>
-                            <div className="space-y-1">
-                              <h2 className="text-base font-semibold text-neutral-900">
-                                {track.label}
-                              </h2>
-                              <p className="text-xs text-neutral-600 font-mono tabular-nums">
-                                {trackPapers.map((p) => p.label).join(' · ')}
-                              </p>
-                            </div>
-                            <p className="text-xs text-neutral-600 leading-relaxed">
-                              {track.description}
-                            </p>
-                          </div>
-
-                          <span
-                            className={`inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0 ${
-                              isCommunity ? 'text-emerald-800' : 'text-slate-900'
+                          <div
+                            className={`px-5 py-2.5 border-b flex items-center justify-between text-xs font-semibold ${
+                              isCommunity
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                : 'bg-slate-50 border-slate-200 text-slate-900'
                             }`}
                           >
-                            Select {track.label}
-                            <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+                            <span>{trackPapers.length} Papers</span>
+                            <span className="font-mono tabular-nums font-medium">
+                              {track.questionCount} Questions
+                            </span>
+                          </div>
+
+                          <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                            <div className="space-y-2.5">
+                              <div
+                                className={`w-10 h-10 rounded-lg border flex items-center justify-center ${
+                                  isCommunity
+                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                    : 'border-slate-200 bg-slate-50 text-slate-800'
+                                }`}
+                              >
+                                <TrackIcon className="w-5 h-5" />
+                              </div>
+                              <div className="space-y-1">
+                                <h2 className="text-base font-semibold text-neutral-900">
+                                  {track.label}
+                                </h2>
+                                <p className="text-xs text-neutral-600 font-mono tabular-nums">
+                                  {trackPapers.map((p) => p.label).join(' · ')}
+                                </p>
+                              </div>
+                              <p className="text-xs text-neutral-600 leading-relaxed">
+                                {track.description}
+                              </p>
+                            </div>
+
+                            <span
+                              className={`inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0 ${
+                                isCommunity ? 'text-emerald-800' : 'text-slate-900'
+                              }`}
+                            >
+                              Select {track.label}
+                              <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             ) : (
               <div className="lg:col-span-7 bg-white border border-neutral-200 rounded-xl overflow-hidden">
@@ -1459,6 +1526,8 @@ export function BasicsCommunitiesQuiz({
                     autoPlay
                     muted
                     playsInline
+                    disablePictureInPicture
+                    onContextMenu={(e) => e.preventDefault()}
                     className="w-full h-full object-cover"
                   />
                 ) : (
@@ -1688,6 +1757,8 @@ export function BasicsCommunitiesQuiz({
                       autoPlay
                       muted
                       playsInline
+                      disablePictureInPicture
+                      onContextMenu={(e) => e.preventDefault()}
                       className="w-full h-full object-cover"
                     />
                   ) : (
@@ -1735,6 +1806,26 @@ export function BasicsCommunitiesQuiz({
               </div>
             </aside>
           </div>
+        ) : !isCompleted && !currentQuestion ? (
+          <section className="bg-white border border-neutral-200 rounded-xl p-8 text-center space-y-4">
+            <ShieldAlert className="w-8 h-8 text-amber-700 mx-auto" />
+            <div className="space-y-1">
+              <h1 className="text-lg font-semibold text-neutral-900">
+                Paper Paused by Administrator
+              </h1>
+              <p className="text-sm text-neutral-600 max-w-md mx-auto">
+                This exam paper is no longer active for learners. Return to view the papers currently enabled by your administrator.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleChooseAnotherPaper}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-neutral-900 text-white text-xs font-medium hover:bg-neutral-800 cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              View Active Papers
+            </button>
+          </section>
         ) : (
           <section
             aria-label="Quiz results"
@@ -1873,6 +1964,7 @@ export function BasicsCommunitiesQuiz({
           </section>
         )}
       </main>
-    </div>
+      </div>
+    </ContentPrivacyShield>
   );
 }

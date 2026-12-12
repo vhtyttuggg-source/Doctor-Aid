@@ -1,4 +1,5 @@
 import type { QuizCategory, QuizPaperGroup, QuizQuestion } from '../data/basicsCommunitiesQuiz';
+import { resolveQuestionPaperGroup } from './quizConfig';
 
 export type QuizTopicFilter = 'all' | QuizCategory;
 export type QuizPaperFilter = 'all' | QuizPaperGroup;
@@ -23,10 +24,7 @@ export function getPaperGroupLabel(paper: QuizPaperGroup): string {
 }
 
 export function getQuestionPaperGroup(question: QuizQuestion): QuizPaperGroup {
-  if (question.paper === 'paper1' || question.paper === 'paper2' || question.paper === 'classical') {
-    return question.paper;
-  }
-  return question.category.toLowerCase() === 'communities' ? 'paper2' : 'paper1';
+  return resolveQuestionPaperGroup(question);
 }
 
 export interface CategoryScore {

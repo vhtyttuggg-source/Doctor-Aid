@@ -77,7 +77,11 @@ function getSupabaseEnv(): { url: string; anonKey: string } {
 export function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.end(JSON.stringify(payload));
 }
 
@@ -153,13 +157,19 @@ export async function authenticateRequest(
     global: { headers: { Authorization: `Bearer ${token}` } },
   });
 
-  const { data, error } = await client.auth.getUser(token);
-  if (error || !data?.user) {
-    sendJson(res, 401, { error: 'Unauthorized: Invalid token' });
+  let user: import('@supabase/supabase-js').User | null = null;
+  try {
+    const { data, error } = await client.auth.getUser(token);
+    if (error || !data?.user) {
+      sendJson(res, 401, { error: 'Unauthorized: Invalid token' });
+      return null;
+    }
+    user = data.user;
+  } catch {
+    sendJson(res, 503, { error: 'Authentication service temporarily unavailable' });
     return null;
   }
 
-  const user = data.user;
   if (!user.id || !user.email || !ID_PATTERN.test(user.id)) {
     sendJson(res, 401, { error: 'Valid authenticated email account is required' });
     return null;
@@ -171,12 +181,52 @@ export async function authenticateRequest(
     (ADMIN_EMAILS as readonly string[]).includes(user.email.trim().toLowerCase());
 
   if (!isAdmin) {
-    const { data: adminRows } = await client
-      .from('admins')
-      .select('uid')
-      .eq('uid', user.id)
-      .limit(1);
-    isAdmin = Array.isArray(adminRows) && adminRows.length > 0;
+    try {
+      const { data: adminRows } = await client
+        .from('admins')
+        .select('uid')
+        .eq('uid', user.id)
+        .limit(1);
+      isAdmin = Array.isArray(adminRows) && adminRows.length > 0;
+    } catch {
+      isAdmin = false;
+    }
+  }
+
+  if (!isAdmin) {
+    let isBlocked = false;
+    try {
+      const { data: userRow, error: userErr } = await client
+        .from('users')
+        .select('is_blocked')
+        .eq('uid', user.id)
+        .maybeSingle();
+      if (!userErr && userRow && Boolean((userRow as { is_blocked?: boolean }).is_blocked)) {
+        isBlocked = true;
+      }
+    } catch {
+      // Ignore optional schema mismatch
+    }
+
+    if (!isBlocked) {
+      try {
+        const { data: reqRow, error: reqErr } = await client
+          .from('access_requests')
+          .select('status')
+          .eq('uid', user.id)
+          .maybeSingle();
+        if (!reqErr && reqRow && (reqRow as { status?: string }).status === 'blocked') {
+          isBlocked = true;
+        }
+      } catch {
+        // Ignore optional schema mismatch
+      }
+    }
+
+    if (isBlocked) {
+      sendJson(res, 403, { error: 'Account access is restricted by an administrator.' });
+      return null;
+    }
   }
 
   return {
@@ -185,6 +235,23 @@ export async function authenticateRequest(
     isAdmin,
     client,
   };
+}
+
+export async function isUserApproved(client: SupabaseClient, uid: string): Promise<boolean> {
+  try {
+    const { data, error } = await client
+      .from('access_requests')
+      .select('status')
+      .eq('uid', uid)
+      .maybeSingle();
+
+    if (error || !data) {
+      return false;
+    }
+    return (data as { status?: string }).status === 'approved';
+  } catch {
+    return false;
+  }
 }
 
 export async function readQuizConfigFromDb(client: SupabaseClient): Promise<QuizConfig> {

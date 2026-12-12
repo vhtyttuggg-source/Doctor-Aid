@@ -8,10 +8,13 @@ import {
   computeDeadlineMs,
   computeRemainingSecondsFromDeadline,
   DEFAULT_QUIZ_CONFIG,
+  filterQuizConfigForActivePapers,
   formatSecondsMMSS,
+  getEffectiveActivePaperSlots,
   getEffectivePaperTimer,
   isAllowedSoundUrl,
   isDeadlineExpired,
+  isPaperSlotActive,
   parseAndClassifyQuizImportText,
   parseCategoryQuizImportText,
   parseCombinedMultiPaperImportText,
@@ -428,4 +431,62 @@ test('supports Basic Paper 2 and Basic Paper 3 (Classical) CSV uploads with flex
   assert.ok(strictRejectCsv.error?.includes('Strict validation failed'));
 });
 
+test('activePapers and activePaperSlots filter learner-accessible tracks and papers while defaulting omitted configs to active', () => {
+  // Backward compatibility when activePapers and activePaperSlots are omitted
+  const legacySlots = getEffectiveActivePaperSlots({});
+  assert.equal(legacySlots['basics:paper1'], true);
+  assert.equal(legacySlots['basics:paper2'], true);
+  assert.equal(legacySlots['basics:classical'], true);
+  assert.equal(legacySlots['communities:paper1'], true);
+  assert.equal(legacySlots['communities:paper2'], true);
+  assert.equal(legacySlots['communities:classical'], true);
 
+  // Deactivating paper2 at paper-level hides both basics:paper2 and communities:paper2
+  const normalizedPaperLevel = validateAndNormalizeQuizConfig({
+    ...DEFAULT_QUIZ_CONFIG,
+    activePapers: { paper1: true, paper2: false, classical: true },
+  });
+  assert.equal(normalizedPaperLevel.valid, true);
+  assert.ok(normalizedPaperLevel.config);
+  assert.equal(normalizedPaperLevel.config?.activePapers?.paper2, false);
+  assert.equal(isPaperSlotActive(normalizedPaperLevel.config!, 'basics', 'paper2'), false);
+  assert.equal(isPaperSlotActive(normalizedPaperLevel.config!, 'communities', 'paper2'), false);
+  assert.equal(isPaperSlotActive(normalizedPaperLevel.config!, 'basics', 'paper1'), true);
+
+  const filteredPaperLevel = filterQuizConfigForActivePapers(normalizedPaperLevel.config!);
+  assert.equal(
+    filteredPaperLevel.questions.some((q) => (q.paper ?? (q.category === 'communities' ? 'paper2' : 'paper1')) === 'paper2'),
+    false,
+  );
+  assert.deepEqual(
+    getPapersForTopic(filteredPaperLevel.questions, 'basics').map((p) => p.id),
+    ['paper1', 'classical'],
+  );
+
+  // Per-slot granularity: enable Basic Paper 1 only, and disable all Community slots
+  const normalizedPerSlot = validateAndNormalizeQuizConfig({
+    ...DEFAULT_QUIZ_CONFIG,
+    activePaperSlots: {
+      'basics:paper1': true,
+      'basics:paper2': false,
+      'basics:classical': false,
+      'communities:paper1': false,
+      'communities:paper2': false,
+      'communities:classical': false,
+    },
+  });
+  assert.equal(normalizedPerSlot.valid, true);
+  assert.ok(normalizedPerSlot.config);
+  const filteredSlots = filterQuizConfigForActivePapers(normalizedPerSlot.config!);
+  assert.deepEqual(
+    getSelectableQuizTracks(filteredSlots.questions).map((t) => t.id),
+    ['basics'],
+  );
+  assert.deepEqual(
+    getPapersForTopic(filteredSlots.questions, 'basics').map((p) => p.id),
+    ['paper1'],
+  );
+  assert.equal(filteredSlots.activePapers?.paper1, true);
+  assert.equal(filteredSlots.activePapers?.paper2, false);
+  assert.equal(filteredSlots.activePapers?.classical, false);
+});

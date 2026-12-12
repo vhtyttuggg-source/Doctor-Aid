@@ -60,12 +60,41 @@ export function AuthMedia({ kind, url, alt, className = '' }: AuthMediaProps) {
   }
 
   if (kind === 'photo') {
-    return <img src={objectUrl} alt={alt} referrerPolicy="no-referrer" className={className} />;
+    return (
+      <img
+        src={objectUrl}
+        alt={alt}
+        referrerPolicy="no-referrer"
+        draggable={false}
+        onContextMenu={(e) => e.preventDefault()}
+        className={`select-none ${className}`}
+      />
+    );
   }
 
   if (kind === 'sound') {
-    return <audio src={objectUrl} controls preload="metadata" aria-label={alt} className={className} />;
+    return (
+      <audio
+        src={objectUrl}
+        controls
+        controlsList="nodownload noplaybackrate"
+        preload="metadata"
+        aria-label={alt}
+        onContextMenu={(e) => e.preventDefault()}
+        className={className}
+      />
+    );
   }
 
-  return <video src={objectUrl} controls playsInline className={className} />;
+  return (
+    <video
+      src={objectUrl}
+      controls
+      playsInline
+      disablePictureInPicture
+      controlsList="nodownload noplaybackrate"
+      onContextMenu={(e) => e.preventDefault()}
+      className={className}
+    />
+  );
 }

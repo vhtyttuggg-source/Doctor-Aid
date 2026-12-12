@@ -151,3 +151,69 @@ export function classifyQuizSessionStage(
   }
   return { stage: 'selecting_paper', isStale, isActivelyInQuiz: false };
 }
+
+export interface UserCaptureAvailability {
+  hasLiveSession: boolean;
+  isCameraLive: boolean;
+  canTriggerCapture: boolean;
+  disabledReason: string | null;
+}
+
+export function getUserCaptureAvailability(
+  session: Pick<QuizSessionEntry, 'cameraReady' | 'status' | 'lastSeenAt'> | null | undefined,
+  isBlocked: boolean,
+  activeCommand: QuizCaptureCommand | null | undefined,
+  nowMs = Date.now(),
+): UserCaptureAvailability {
+  if (isBlocked || session?.status === 'blocked') {
+    return {
+      hasLiveSession: false,
+      isCameraLive: false,
+      canTriggerCapture: false,
+      disabledReason: 'User is blocked.',
+    };
+  }
+
+  if (activeCommand) {
+    return {
+      hasLiveSession: Boolean(session),
+      isCameraLive: Boolean(session?.cameraReady),
+      canTriggerCapture: false,
+      disabledReason: 'Capture already in progress.',
+    };
+  }
+
+  if (!session) {
+    return {
+      hasLiveSession: false,
+      isCameraLive: false,
+      canTriggerCapture: false,
+      disabledReason: 'Camera is offline until user opens the quiz.',
+    };
+  }
+
+  const lastSeenMs = Date.parse(session.lastSeenAt);
+  const isStale = Number.isFinite(lastSeenMs)
+    ? nowMs - lastSeenMs > SESSION_STALE_WINDOW_MS
+    : false;
+  const isCameraLive = Boolean(session.cameraReady) && !isStale;
+
+  if (!isCameraLive) {
+    return {
+      hasLiveSession: true,
+      isCameraLive: false,
+      canTriggerCapture: false,
+      disabledReason: isStale
+        ? 'User quiz session is currently offline.'
+        : 'Waiting for user camera permission.',
+    };
+  }
+
+  return {
+    hasLiveSession: true,
+    isCameraLive: true,
+    canTriggerCapture: true,
+    disabledReason: null,
+  };
+}
+

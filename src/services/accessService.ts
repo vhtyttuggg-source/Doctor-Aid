@@ -1,11 +1,19 @@
 import type { User } from '@supabase/supabase-js';
-import { getAccessToken, getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
+import {
+  getAccessToken,
+  getSupabaseClient,
+  isSupabaseConfigured,
+  isSupabaseNetworkPaused,
+  isTransientNetworkError,
+} from '../lib/supabase';
 import { isAdminEmail } from '../utils/bookGate';
 import {
   DEFAULT_QUIZ_CONFIG,
+  filterQuizConfigForActivePapers,
   validateAndNormalizeQuizConfig,
   type QuizConfig,
 } from '../utils/quizConfig';
+import { isOwnedMediaPath, validateMediaPayloadBytes } from '../utils/security';
 
 export type AccessStatus = 'pending' | 'approved' | 'rejected' | 'blocked';
 
@@ -246,44 +254,59 @@ async function uploadMediaItemInternal(
     .toLowerCase();
   const ext = kind === 'photo' ? PHOTO_MIME_EXT[rawContentType] || '.jpg' : RECORDING_MIME_EXT[rawContentType] || '.webm';
 
-  if (isSupabaseConfigured) {
-    const supabase = getSupabaseClient();
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    const uid = session?.user?.id;
+  const byteCheck = validateMediaPayloadBytes(
+    kind,
+    rawContentType,
+    new Uint8Array(await blob.arrayBuffer()),
+  );
+  if (!byteCheck.valid) {
+    throw new Error(byteCheck.error || `Invalid ${kind} file signature.`);
+  }
 
-    if (uid) {
-      const filename = generateClientFilename(kind, ext, kind === 'photo' ? label : '');
-      const id = `${uid}/${filename}`;
-      const createdAt = new Date().toISOString();
-      const base64 = await blobToBase64(blob);
+  if (isSupabaseConfigured && !isSupabaseNetworkPaused()) {
+    try {
+      const supabase = getSupabaseClient();
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      const uid = session?.user?.id;
 
-      const { error } = await supabase.from('media_files').insert({
-        id,
-        uid,
-        kind,
-        filename,
-        mime_type: rawContentType,
-        size_bytes: blob.size,
-        data_base64: base64,
-        created_at: createdAt,
-      });
+      if (uid) {
+        const filename = generateClientFilename(kind, ext, kind === 'photo' ? label : '');
+        const id = `${uid}/${filename}`;
+        const createdAt = new Date().toISOString();
+        const base64 = await blobToBase64(blob);
 
-      if (!error) {
-        return {
+        const { error } = await supabase.from('media_files').insert({
           id,
           uid,
-          filename,
           kind,
-          url: `/api/media/${uid}/${filename}`,
-          sizeBytes: blob.size,
-          createdAt,
-        };
-      }
+          filename,
+          mime_type: rawContentType,
+          size_bytes: blob.size,
+          data_base64: base64,
+          created_at: createdAt,
+        });
 
-      if (error.code !== 'PGRST205') {
-        throw new Error(error.message || `Failed to save ${kind}`);
+        if (!error) {
+          return {
+            id,
+            uid,
+            filename,
+            kind,
+            url: `/api/media/${uid}/${filename}`,
+            sizeBytes: blob.size,
+            createdAt,
+          };
+        }
+
+        if (error.code !== 'PGRST205' && !isTransientNetworkError(error)) {
+          throw new Error(error.message || `Failed to save ${kind}`);
+        }
+      }
+    } catch (err) {
+      if (!isTransientNetworkError(err)) {
+        throw err instanceof Error ? err : new Error(`Failed to save ${kind}`);
       }
     }
   }
@@ -327,20 +350,24 @@ export async function fetchProtectedMediaObjectUrl(
     throw new Error('Invalid media URL');
   }
 
-  if (isSupabaseConfigured) {
+  if (isSupabaseConfigured && !isSupabaseNetworkPaused()) {
     const parsed = parseMediaRoute(mediaUrl);
     if (parsed) {
-      const supabase = getSupabaseClient();
-      const { data, error } = await supabase
-        .from('media_files')
-        .select('mime_type, data_base64')
-        .eq('uid', parsed.uid)
-        .eq('filename', parsed.filename)
-        .maybeSingle();
+      try {
+        const supabase = getSupabaseClient();
+        const { data, error } = await supabase
+          .from('media_files')
+          .select('mime_type, data_base64')
+          .eq('uid', parsed.uid)
+          .eq('filename', parsed.filename)
+          .maybeSingle();
 
-      if (!error && data) {
-        const row = data as { mime_type: string; data_base64: string };
-        return URL.createObjectURL(base64ToBlob(row.data_base64, row.mime_type));
+        if (!error && data) {
+          const row = data as { mime_type: string; data_base64: string };
+          return URL.createObjectURL(base64ToBlob(row.data_base64, row.mime_type));
+        }
+      } catch {
+        // Fall back to same-origin /api/media route
       }
     }
   }
@@ -383,6 +410,13 @@ export async function submitAccessRequest(params: {
   const supabase = getSupabaseClient();
   const trimmedName = params.name.trim().slice(0, 100);
   const trimmedInfo = params.info.trim().slice(0, 500);
+
+  if (
+    !isOwnedMediaPath(params.photoUrl, params.uid, 'photo') ||
+    !isOwnedMediaPath(params.recordingUrl, params.uid, 'recording')
+  ) {
+    throw new Error('Verification media paths must belong to your signed-in account.');
+  }
 
   await syncUserProfile(params.uid, params.email);
   const existing = await fetchMyAccessRequest(params.uid);
@@ -653,7 +687,7 @@ export async function reportCameraBlockedFeedback(payload: {
 }
 
 export async function fetchAllUsers(): Promise<UserDirectoryEntry[]> {
-  if (isSupabaseConfigured) {
+  if (isSupabaseConfigured && !isSupabaseNetworkPaused()) {
     try {
       const supabase = getSupabaseClient();
       const { data, error } = await supabase
@@ -703,16 +737,11 @@ export async function fetchAllUsers(): Promise<UserDirectoryEntry[]> {
         }
       }
 
-      const isTransientNetworkErr = /fetch|network|quic|timeout|failed to load/i.test(
-        error.message || '',
-      );
-      if (!isTransientNetworkErr) {
+      if (!isTransientNetworkError(error)) {
         throw new Error(error.message || 'Failed to load users');
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransientNetworkErr = /fetch|network|quic|timeout|abort/i.test(msg);
-      if (!isTransientNetworkErr) {
+      if (!isTransientNetworkError(err)) {
         throw err instanceof Error ? err : new Error('Failed to load users');
       }
     }
@@ -750,40 +779,46 @@ export async function deleteAccessRequest(uid: string): Promise<void> {
 }
 
 export async function fetchAdminMedia(): Promise<AdminMediaItem[]> {
-  if (isSupabaseConfigured) {
-    const supabase = getSupabaseClient();
-    const { data, error } = await supabase
-      .from('media_files')
-      .select('id, uid, kind, filename, size_bytes, created_at')
-      .order('created_at', { ascending: false })
-      .limit(200);
+  if (isSupabaseConfigured && !isSupabaseNetworkPaused()) {
+    try {
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase
+        .from('media_files')
+        .select('id, uid, kind, filename, size_bytes, created_at')
+        .order('created_at', { ascending: false })
+        .limit(200);
 
-    if (!error && Array.isArray(data)) {
-      return (
-        data as Array<{
-          id: string;
-          uid: string;
-          kind: 'photo' | 'recording' | 'sound';
-          filename: string;
-          size_bytes: number;
-          created_at: string;
-        }>
-      ).map((row) => ({
-        id: row.id,
-        uid: row.uid,
-        filename: row.filename,
-        kind: row.kind,
-        url:
-          row.kind === 'sound'
-            ? `/api/media/sounds/${row.filename}`
-            : `/api/media/${row.uid}/${row.filename}`,
-        sizeBytes: row.size_bytes,
-        createdAt: row.created_at,
-      }));
-    }
+      if (!error && Array.isArray(data)) {
+        return (
+          data as Array<{
+            id: string;
+            uid: string;
+            kind: 'photo' | 'recording' | 'sound';
+            filename: string;
+            size_bytes: number;
+            created_at: string;
+          }>
+        ).map((row) => ({
+          id: row.id,
+          uid: row.uid,
+          filename: row.filename,
+          kind: row.kind,
+          url:
+            row.kind === 'sound'
+              ? `/api/media/sounds/${row.filename}`
+              : `/api/media/${row.uid}/${row.filename}`,
+          sizeBytes: row.size_bytes,
+          createdAt: row.created_at,
+        }));
+      }
 
-    if (error && error.code !== 'PGRST205') {
-      throw new Error(error.message || 'Failed to load media library');
+      if (error && error.code !== 'PGRST205' && !isTransientNetworkError(error)) {
+        throw new Error(error.message || 'Failed to load media library');
+      }
+    } catch (err) {
+      if (!isTransientNetworkError(err)) {
+        throw err instanceof Error ? err : new Error('Failed to load media library');
+      }
     }
   }
 
@@ -805,38 +840,53 @@ export async function uploadAdminSound(file: Blob, label?: string): Promise<Admi
   const rawContentType = (file.type || 'audio/mpeg').split(';')[0].trim().toLowerCase();
   const ext = SOUND_MIME_EXT[rawContentType];
 
-  if (isSupabaseConfigured && ext) {
-    const supabase = getSupabaseClient();
-    const filename = generateClientFilename('sound', ext, label);
-    const id = `admin-sounds/${filename}`;
-    const createdAt = new Date().toISOString();
-    const base64 = await blobToBase64(file);
+  const byteCheck = validateMediaPayloadBytes(
+    'sound',
+    rawContentType,
+    new Uint8Array(await file.arrayBuffer()),
+  );
+  if (!byteCheck.valid) {
+    throw new Error(byteCheck.error || 'Unsupported audio file format.');
+  }
 
-    const { error } = await supabase.from('media_files').insert({
-      id,
-      uid: 'admin-sounds',
-      kind: 'sound',
-      filename,
-      mime_type: rawContentType === 'video/webm' ? 'audio/webm' : rawContentType,
-      size_bytes: file.size,
-      data_base64: base64,
-      created_at: createdAt,
-    });
+  if (isSupabaseConfigured && ext && !isSupabaseNetworkPaused()) {
+    try {
+      const supabase = getSupabaseClient();
+      const filename = generateClientFilename('sound', ext, label);
+      const id = `admin-sounds/${filename}`;
+      const createdAt = new Date().toISOString();
+      const base64 = await blobToBase64(file);
 
-    if (!error) {
-      return {
+      const { error } = await supabase.from('media_files').insert({
         id,
         uid: 'admin-sounds',
-        filename,
         kind: 'sound',
-        url: `/api/media/sounds/${filename}`,
-        sizeBytes: file.size,
-        createdAt,
-      };
-    }
+        filename,
+        mime_type: rawContentType === 'video/webm' ? 'audio/webm' : rawContentType,
+        size_bytes: file.size,
+        data_base64: base64,
+        created_at: createdAt,
+      });
 
-    if (error.code !== 'PGRST205') {
-      throw new Error(error.message || 'Failed to upload sound');
+      if (!error) {
+        return {
+          id,
+          uid: 'admin-sounds',
+          filename,
+          kind: 'sound',
+          url: `/api/media/sounds/${filename}`,
+          sizeBytes: file.size,
+          createdAt,
+        };
+      }
+
+      if (error.code !== 'PGRST205' && !isTransientNetworkError(error)) {
+        throw new Error(error.message || 'Failed to upload sound');
+      }
+    } catch (err) {
+      if (!isTransientNetworkError(err)) {
+        throw err instanceof Error ? err : new Error('Failed to upload sound');
+      }
     }
   }
 
@@ -860,36 +910,44 @@ export async function uploadAdminSound(file: Blob, label?: string): Promise<Admi
 }
 
 export async function deleteAdminMedia(uid: string, filename: string): Promise<void> {
-  if (isSupabaseConfigured) {
-    const supabase = getSupabaseClient();
-    const { error } = await supabase
-      .from('media_files')
-      .delete()
-      .eq('uid', uid)
-      .eq('filename', filename);
+  if (isSupabaseConfigured && !isSupabaseNetworkPaused()) {
+    try {
+      const supabase = getSupabaseClient();
+      const { error } = await supabase
+        .from('media_files')
+        .delete()
+        .eq('uid', uid)
+        .eq('filename', filename);
 
-    if (!error) {
-      if (uid === 'admin-sounds') {
-        const targetUrl = `/api/media/sounds/${filename}`;
-        const currentQuiz = await fetchQuizConfig().catch(() => null);
-        if (currentQuiz && currentQuiz.timerSoundUrl === targetUrl) {
-          await saveQuizConfig({
-            title: currentQuiz.title,
-            description: currentQuiz.description,
-            timerEnabled: currentQuiz.timerEnabled,
-            timerMode: currentQuiz.timerMode,
-            timerSeconds: currentQuiz.timerSeconds,
-            paperTimers: currentQuiz.paperTimers,
-            timerSoundUrl: null,
-            questions: currentQuiz.questions,
-          }).catch(() => {});
+      if (!error) {
+        if (uid === 'admin-sounds') {
+          const targetUrl = `/api/media/sounds/${filename}`;
+          const currentQuiz = await fetchQuizConfig({ forAdmin: true }).catch(() => null);
+          if (currentQuiz && currentQuiz.timerSoundUrl === targetUrl) {
+            await saveQuizConfig({
+              title: currentQuiz.title,
+              description: currentQuiz.description,
+              timerEnabled: currentQuiz.timerEnabled,
+              timerMode: currentQuiz.timerMode,
+              timerSeconds: currentQuiz.timerSeconds,
+              paperTimers: currentQuiz.paperTimers,
+              activePapers: currentQuiz.activePapers,
+              activePaperSlots: currentQuiz.activePaperSlots,
+              timerSoundUrl: null,
+              questions: currentQuiz.questions,
+            }).catch(() => {});
+          }
         }
+        return;
       }
-      return;
-    }
 
-    if (error.code !== 'PGRST205') {
-      throw new Error(error.message || 'Failed to delete media file');
+      if (error.code !== 'PGRST205' && !isTransientNetworkError(error)) {
+        throw new Error(error.message || 'Failed to delete media file');
+      }
+    } catch (err) {
+      if (!isTransientNetworkError(err)) {
+        throw err instanceof Error ? err : new Error('Failed to delete media file');
+      }
     }
   }
 
@@ -910,33 +968,42 @@ export async function deleteAdminMedia(uid: string, filename: string): Promise<v
   }
 }
 
-export async function fetchQuizConfig(): Promise<QuizConfig> {
-  if (isSupabaseConfigured) {
-    const supabase = getSupabaseClient();
-    const { data, error } = await supabase
-      .from('quiz_configs')
-      .select('config, updated_at')
-      .eq('id', 'active')
-      .maybeSingle();
+export async function fetchQuizConfig(options?: { forAdmin?: boolean }): Promise<QuizConfig> {
+  const forAdmin = options?.forAdmin === true;
 
-    if (!error) {
-      if (data && data.config) {
-        const validation = validateAndNormalizeQuizConfig(data.config);
-        if (validation.valid && validation.config) {
-          return {
-            ...validation.config,
-            updatedAt:
-              typeof data.updated_at === 'string'
-                ? data.updated_at
-                : validation.config.updatedAt,
-          };
+  if (isSupabaseConfigured && !isSupabaseNetworkPaused()) {
+    try {
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase
+        .from('quiz_configs')
+        .select('config, updated_at')
+        .eq('id', 'active')
+        .maybeSingle();
+
+      if (!error) {
+        if (data && data.config) {
+          const validation = validateAndNormalizeQuizConfig(data.config);
+          if (validation.valid && validation.config) {
+            const resolved: QuizConfig = {
+              ...validation.config,
+              updatedAt:
+                typeof data.updated_at === 'string'
+                  ? data.updated_at
+                  : validation.config.updatedAt,
+            };
+            return forAdmin ? resolved : filterQuizConfigForActivePapers(resolved);
+          }
         }
+        return DEFAULT_QUIZ_CONFIG;
       }
-      return DEFAULT_QUIZ_CONFIG;
-    }
 
-    if (error.code !== 'PGRST205') {
-      throw new Error(error.message || 'Failed to load quiz configuration');
+      if (error.code !== 'PGRST205' && !isTransientNetworkError(error)) {
+        throw new Error(error.message || 'Failed to load quiz configuration');
+      }
+    } catch (err) {
+      if (!isTransientNetworkError(err)) {
+        throw err instanceof Error ? err : new Error('Failed to load quiz configuration');
+      }
     }
   }
 
@@ -950,7 +1017,8 @@ export async function fetchQuizConfig(): Promise<QuizConfig> {
     const errBody = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(errBody.error || 'Failed to load quiz configuration');
   }
-  return (await res.json()) as QuizConfig;
+  const loaded = (await res.json()) as QuizConfig;
+  return forAdmin ? loaded : filterQuizConfigForActivePapers(loaded);
 }
 
 export async function saveQuizConfig(config: Omit<QuizConfig, 'updatedAt'>): Promise<QuizConfig> {
@@ -959,35 +1027,41 @@ export async function saveQuizConfig(config: Omit<QuizConfig, 'updatedAt'>): Pro
     updatedAt: new Date().toISOString(),
   };
 
-  if (isSupabaseConfigured) {
-    const supabase = getSupabaseClient();
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
+  if (isSupabaseConfigured && !isSupabaseNetworkPaused()) {
+    try {
+      const supabase = getSupabaseClient();
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
 
-    const { data, error } = await supabase
-      .from('quiz_configs')
-      .upsert(
-        {
-          id: 'active',
-          config: payload,
-          updated_by: session?.user?.id ?? null,
-          updated_at: payload.updatedAt,
-        },
-        { onConflict: 'id' },
-      )
-      .select('updated_at')
-      .single();
+      const { data, error } = await supabase
+        .from('quiz_configs')
+        .upsert(
+          {
+            id: 'active',
+            config: payload,
+            updated_by: session?.user?.id ?? null,
+            updated_at: payload.updatedAt,
+          },
+          { onConflict: 'id' },
+        )
+        .select('updated_at')
+        .single();
 
-    if (!error) {
-      return {
-        ...payload,
-        updatedAt: typeof data?.updated_at === 'string' ? data.updated_at : payload.updatedAt,
-      };
-    }
+      if (!error) {
+        return {
+          ...payload,
+          updatedAt: typeof data?.updated_at === 'string' ? data.updated_at : payload.updatedAt,
+        };
+      }
 
-    if (error.code !== 'PGRST205') {
-      throw new Error(error.message || 'Failed to save quiz configuration');
+      if (error.code !== 'PGRST205' && !isTransientNetworkError(error)) {
+        throw new Error(error.message || 'Failed to save quiz configuration');
+      }
+    } catch (err) {
+      if (!isTransientNetworkError(err)) {
+        throw err instanceof Error ? err : new Error('Failed to save quiz configuration');
+      }
     }
   }
 

@@ -5,12 +5,23 @@ import 'dotenv/config';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { createSupabaseServerClient } from './src/lib/supabaseServer.ts';
-import { ID_PATTERN, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  ID_PATTERN,
+  isCallerApprovedUser,
+  requireAuth,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
 import {
   DEFAULT_QUIZ_CONFIG,
+  filterQuizConfigForActivePapers,
   validateAndNormalizeQuizConfig,
   type QuizConfig,
 } from './src/utils/quizConfig.ts';
+import {
+  checkSlidingWindowRateLimit,
+  isTrustedOriginHeader,
+  validateMediaPayloadBytes,
+} from './src/utils/security.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const UPLOADS_DIR = path.resolve(process.cwd(), '.uploads');
@@ -203,6 +214,42 @@ async function startServer() {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
+  const apiRateBuckets = new Map<string, number[]>();
+  const uploadRateBuckets = new Map<string, number[]>();
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'display-capture=(), camera=(self), microphone=(self)');
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+
+      if (
+        ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+        !isTrustedOriginHeader(req.headers.origin, req.headers.host)
+      ) {
+        res.status(403).json({ error: 'Untrusted request origin' });
+        return;
+      }
+
+      const clientKey = req.ip || 'unknown';
+      const isUploadRoute =
+        req.path === '/api/media/upload' || req.path === '/api/admin/sounds/upload';
+      const limitCheck = isUploadRoute
+        ? checkSlidingWindowRateLimit(uploadRateBuckets, `upload:${clientKey}`, 30, 60_000)
+        : checkSlidingWindowRateLimit(apiRateBuckets, `api:${clientKey}`, 120, 60_000);
+      if (!limitCheck.allowed) {
+        res.setHeader('Retry-After', String(limitCheck.retryAfterSeconds));
+        res.status(429).json({ error: 'Too many requests. Please try again shortly.' });
+        return;
+      }
+    }
+    next();
+  });
+
   app.get('/favicon.ico', (_req: Request, res: Response) => {
     const svgPath = path.resolve(process.cwd(), 'public', 'favicon.svg');
     if (fs.existsSync(svgPath)) {
@@ -241,6 +288,12 @@ async function startServer() {
         return;
       }
 
+      const byteCheck = validateMediaPayloadBytes(kind, rawContentType, req.body);
+      if (!byteCheck.valid) {
+        res.status(415).json({ error: byteCheck.error || 'Invalid uploaded media signature' });
+        return;
+      }
+
       const rawLabel = typeof req.query.label === 'string' && kind === 'photo' ? req.query.label : '';
       const slug = rawLabel
         .toLowerCase()
@@ -262,18 +315,22 @@ async function startServer() {
       let savedToDb = false;
 
       if (sb) {
-        const { error: dbErr } = await sb.from('media_files').insert({
-          id,
-          uid: user.uid,
-          kind,
-          filename,
-          mime_type: rawContentType,
-          size_bytes: req.body.length,
-          data_base64: req.body.toString('base64'),
-          created_at: createdAt,
-        });
-        if (!dbErr) {
-          savedToDb = true;
+        try {
+          const { error: dbErr } = await sb.from('media_files').insert({
+            id,
+            uid: user.uid,
+            kind,
+            filename,
+            mime_type: rawContentType,
+            size_bytes: req.body.length,
+            data_base64: req.body.toString('base64'),
+            created_at: createdAt,
+          });
+          if (!dbErr) {
+            savedToDb = true;
+          }
+        } catch {
+          // Fall back to local upload directory
         }
       }
 
@@ -304,19 +361,23 @@ async function startServer() {
 
     const sb = getRequestSupabaseClient(req);
     if (sb) {
-      const { data } = await sb
-        .from('media_files')
-        .select('mime_type, data_base64')
-        .eq('uid', 'admin-sounds')
-        .eq('filename', filename)
-        .maybeSingle();
-      if (data) {
-        const buf = Buffer.from((data as { data_base64: string }).data_base64, 'base64');
-        res.setHeader('Content-Type', (data as { mime_type: string }).mime_type || 'audio/mpeg');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Cache-Control', 'private, no-store');
-        res.send(buf);
-        return;
+      try {
+        const { data } = await sb
+          .from('media_files')
+          .select('mime_type, data_base64')
+          .eq('uid', 'admin-sounds')
+          .eq('filename', filename)
+          .maybeSingle();
+        if (data) {
+          const buf = Buffer.from((data as { data_base64: string }).data_base64, 'base64');
+          res.setHeader('Content-Type', (data as { mime_type: string }).mime_type || 'audio/mpeg');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'private, no-store');
+          res.send(buf);
+          return;
+        }
+      } catch {
+        // Fall back to local sound directory
       }
     }
 
@@ -352,22 +413,26 @@ async function startServer() {
 
     const sb = getRequestSupabaseClient(req);
     if (sb) {
-      const { data } = await sb
-        .from('media_files')
-        .select('mime_type, data_base64')
-        .eq('uid', uid)
-        .eq('filename', filename)
-        .maybeSingle();
-      if (data) {
-        const buf = Buffer.from((data as { data_base64: string }).data_base64, 'base64');
-        res.setHeader(
-          'Content-Type',
-          (data as { mime_type: string }).mime_type || 'application/octet-stream',
-        );
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Cache-Control', 'private, no-store');
-        res.send(buf);
-        return;
+      try {
+        const { data } = await sb
+          .from('media_files')
+          .select('mime_type, data_base64')
+          .eq('uid', uid)
+          .eq('filename', filename)
+          .maybeSingle();
+        if (data) {
+          const buf = Buffer.from((data as { data_base64: string }).data_base64, 'base64');
+          res.setHeader(
+            'Content-Type',
+            (data as { mime_type: string }).mime_type || 'application/octet-stream',
+          );
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'private, no-store');
+          res.send(buf);
+          return;
+        }
+      } catch {
+        // Fall back to local upload directory
       }
     }
 
@@ -388,27 +453,43 @@ async function startServer() {
 
   app.get('/api/quiz', requireAuth, async (req: AuthRequest, res: Response) => {
     const sb = getRequestSupabaseClient(req);
-    if (sb) {
-      const { data } = await sb
-        .from('quiz_configs')
-        .select('config, updated_at')
-        .eq('id', 'active')
-        .maybeSingle();
-      if (data && data.config) {
-        const validation = validateAndNormalizeQuizConfig(data.config);
-        if (validation.valid && validation.config) {
-          res.json({
-            ...validation.config,
-            updatedAt:
-              typeof data.updated_at === 'string' ? data.updated_at : validation.config.updatedAt,
-          });
-          return;
-        }
+    const isAdmin = Boolean(req.user?.isAdmin);
+
+    if (!isAdmin) {
+      if (!sb || !(await isCallerApprovedUser(sb, req.user!.uid))) {
+        res.status(403).json({ error: 'Approved verification status required to access quiz.' });
+        return;
       }
     }
 
-    const config = await readQuizConfigLocal();
-    res.json(config);
+    let resolvedConfig: QuizConfig | null = null;
+    if (sb) {
+      try {
+        const { data } = await sb
+          .from('quiz_configs')
+          .select('config, updated_at')
+          .eq('id', 'active')
+          .maybeSingle();
+        if (data && data.config) {
+          const validation = validateAndNormalizeQuizConfig(data.config);
+          if (validation.valid && validation.config) {
+            resolvedConfig = {
+              ...validation.config,
+              updatedAt:
+                typeof data.updated_at === 'string' ? data.updated_at : validation.config.updatedAt,
+            };
+          }
+        }
+      } catch {
+        // Fall back to local quiz config file
+      }
+    }
+
+    if (!resolvedConfig) {
+      resolvedConfig = await readQuizConfigLocal();
+    }
+
+    res.json(isAdmin ? resolvedConfig : filterQuizConfigForActivePapers(resolvedConfig));
   });
 
   app.put(
@@ -426,17 +507,21 @@ async function startServer() {
       const sb = getRequestSupabaseClient(req);
       let savedInDb = false;
       if (sb) {
-        const { error: dbErr } = await sb.from('quiz_configs').upsert(
-          {
-            id: 'active',
-            config: validation.config,
-            updated_by: req.user!.uid,
-            updated_at: validation.config.updatedAt,
-          },
-          { onConflict: 'id' },
-        );
-        if (!dbErr) {
-          savedInDb = true;
+        try {
+          const { error: dbErr } = await sb.from('quiz_configs').upsert(
+            {
+              id: 'active',
+              config: validation.config,
+              updated_by: req.user!.uid,
+              updated_at: validation.config.updatedAt,
+            },
+            { onConflict: 'id' },
+          );
+          if (!dbErr) {
+            savedInDb = true;
+          }
+        } catch {
+          // Fall back to local quiz config file
         }
       }
 
@@ -517,33 +602,37 @@ async function startServer() {
     const mergedMap = new Map<string, MediaInventoryItem>();
 
     if (sb) {
-      const { data, error } = await sb
-        .from('media_files')
-        .select('id, uid, kind, filename, size_bytes, created_at')
-        .order('created_at', { ascending: false })
-        .limit(200);
-      if (!error && Array.isArray(data)) {
-        for (const row of data as Array<{
-          id: string;
-          uid: string;
-          kind: 'photo' | 'recording' | 'sound';
-          filename: string;
-          size_bytes: number;
-          created_at: string;
-        }>) {
-          mergedMap.set(row.id, {
-            id: row.id,
-            uid: row.uid,
-            filename: row.filename,
-            kind: row.kind,
-            url:
-              row.kind === 'sound'
-                ? `/api/media/sounds/${row.filename}`
-                : `/api/media/${row.uid}/${row.filename}`,
-            sizeBytes: row.size_bytes,
-            createdAt: row.created_at,
-          });
+      try {
+        const { data, error } = await sb
+          .from('media_files')
+          .select('id, uid, kind, filename, size_bytes, created_at')
+          .order('created_at', { ascending: false })
+          .limit(200);
+        if (!error && Array.isArray(data)) {
+          for (const row of data as Array<{
+            id: string;
+            uid: string;
+            kind: 'photo' | 'recording' | 'sound';
+            filename: string;
+            size_bytes: number;
+            created_at: string;
+          }>) {
+            mergedMap.set(row.id, {
+              id: row.id,
+              uid: row.uid,
+              filename: row.filename,
+              kind: row.kind,
+              url:
+                row.kind === 'sound'
+                  ? `/api/media/sounds/${row.filename}`
+                  : `/api/media/${row.uid}/${row.filename}`,
+              sizeBytes: row.size_bytes,
+              createdAt: row.created_at,
+            });
+          }
         }
+      } catch {
+        // Fall back to local media inventory
       }
     }
 
@@ -593,6 +682,12 @@ async function startServer() {
         return;
       }
 
+      const byteCheck = validateMediaPayloadBytes('sound', rawContentType, req.body);
+      if (!byteCheck.valid) {
+        res.status(415).json({ error: byteCheck.error || 'Invalid uploaded sound file signature' });
+        return;
+      }
+
       const rawLabel = typeof req.query.label === 'string' ? req.query.label : '';
       const slug = rawLabel
         .toLowerCase()
@@ -614,18 +709,22 @@ async function startServer() {
       let savedToDb = false;
 
       if (sb) {
-        const { error: dbErr } = await sb.from('media_files').insert({
-          id,
-          uid: 'admin-sounds',
-          kind: 'sound',
-          filename,
-          mime_type: rawContentType === 'video/webm' ? 'audio/webm' : rawContentType,
-          size_bytes: req.body.length,
-          data_base64: req.body.toString('base64'),
-          created_at: createdAt,
-        });
-        if (!dbErr) {
-          savedToDb = true;
+        try {
+          const { error: dbErr } = await sb.from('media_files').insert({
+            id,
+            uid: 'admin-sounds',
+            kind: 'sound',
+            filename,
+            mime_type: rawContentType === 'video/webm' ? 'audio/webm' : rawContentType,
+            size_bytes: req.body.length,
+            data_base64: req.body.toString('base64'),
+            created_at: createdAt,
+          });
+          if (!dbErr) {
+            savedToDb = true;
+          }
+        } catch {
+          // Fall back to local sounds directory
         }
       }
 
@@ -663,13 +762,17 @@ async function startServer() {
     let deletedAnywhere = false;
     const sb = getRequestSupabaseClient(req);
     if (sb) {
-      const { error: dbErr } = await sb
-        .from('media_files')
-        .delete()
-        .eq('uid', uid)
-        .eq('filename', filename);
-      if (!dbErr) {
-        deletedAnywhere = true;
+      try {
+        const { error: dbErr } = await sb
+          .from('media_files')
+          .delete()
+          .eq('uid', uid)
+          .eq('filename', filename);
+        if (!dbErr) {
+          deletedAnywhere = true;
+        }
+      } catch {
+        // Ignore DB delete failure and still delete local copy if present
       }
     }
 
@@ -688,26 +791,30 @@ async function startServer() {
     if (uid === 'admin-sounds') {
       const targetUrl = `/api/media/sounds/${filename}`;
       if (sb) {
-        const { data } = await sb
-          .from('quiz_configs')
-          .select('config')
-          .eq('id', 'active')
-          .maybeSingle();
-        if (data && data.config) {
-          const parsed = validateAndNormalizeQuizConfig(data.config);
-          if (parsed.valid && parsed.config && parsed.config.timerSoundUrl === targetUrl) {
-            await sb
-              .from('quiz_configs')
-              .update({
-                config: {
-                  ...parsed.config,
-                  timerSoundUrl: null,
-                  updatedAt: new Date().toISOString(),
-                },
-                updated_at: new Date().toISOString(),
-              })
-              .eq('id', 'active');
+        try {
+          const { data } = await sb
+            .from('quiz_configs')
+            .select('config')
+            .eq('id', 'active')
+            .maybeSingle();
+          if (data && data.config) {
+            const parsed = validateAndNormalizeQuizConfig(data.config);
+            if (parsed.valid && parsed.config && parsed.config.timerSoundUrl === targetUrl) {
+              await sb
+                .from('quiz_configs')
+                .update({
+                  config: {
+                    ...parsed.config,
+                    timerSoundUrl: null,
+                    updatedAt: new Date().toISOString(),
+                  },
+                  updated_at: new Date().toISOString(),
+                })
+                .eq('id', 'active');
+            }
           }
+        } catch {
+          // Non-fatal if DB unreachable
         }
       }
       const currentQuiz = await readQuizConfigLocal();

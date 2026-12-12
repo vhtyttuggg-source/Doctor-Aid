@@ -102,6 +102,21 @@ as $$
   );
 $$;
 
+create or replace function public.is_approved_user()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select not public.is_blocked_user() and exists (
+    select 1
+    from public.access_requests ar
+    where ar.uid = auth.uid()::text
+      and ar.status = 'approved'
+  );
+$$;
+
 alter table public.users enable row level security;
 alter table public.admins enable row level security;
 alter table public.access_requests enable row level security;
@@ -169,6 +184,8 @@ create policy "access_requests_insert_own"
     and status = 'pending'
     and reviewed_by is null
     and email = coalesce(auth.jwt() ->> 'email', email)
+    and photo_url like ('/api/media/' || auth.uid()::text || '/photo_%')
+    and recording_url like ('/api/media/' || auth.uid()::text || '/recording_%')
     and not public.is_blocked_user()
   );
 
@@ -184,7 +201,13 @@ create policy "access_requests_update_resubmit"
   on public.access_requests for update
   to authenticated
   using (auth.uid()::text = uid and status = 'rejected' and not public.is_blocked_user())
-  with check (auth.uid()::text = uid and status = 'pending' and not public.is_blocked_user());
+  with check (
+    auth.uid()::text = uid
+    and status = 'pending'
+    and photo_url like ('/api/media/' || auth.uid()::text || '/photo_%')
+    and recording_url like ('/api/media/' || auth.uid()::text || '/recording_%')
+    and not public.is_blocked_user()
+  );
 
 drop policy if exists "access_requests_delete_admin" on public.access_requests;
 create policy "access_requests_delete_admin"
@@ -196,7 +219,11 @@ drop policy if exists "camera_feedback_insert_any" on public.camera_feedback;
 create policy "camera_feedback_insert_any"
   on public.camera_feedback for insert
   to anon, authenticated
-  with check (char_length(reason) between 1 and 300);
+  with check (
+    char_length(error_name) between 1 and 64
+    and char_length(reason) between 1 and 300
+    and char_length(note) <= 300
+  );
 
 drop policy if exists "camera_feedback_select_admin" on public.camera_feedback;
 create policy "camera_feedback_select_admin"
@@ -258,7 +285,7 @@ drop policy if exists "quiz_configs_select_authenticated" on public.quiz_configs
 create policy "quiz_configs_select_authenticated"
   on public.quiz_configs for select
   to authenticated
-  using (true);
+  using (public.is_admin() or public.is_approved_user());
 
 drop policy if exists "quiz_configs_insert_admin" on public.quiz_configs;
 create policy "quiz_configs_insert_admin"
